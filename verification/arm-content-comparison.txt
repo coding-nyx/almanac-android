@@ -1,0 +1,3 @@
+Compared every ZIP entry against the verified universal Papertrail-1.3-debug.apk.
+Removed entries: lib/x86/libdigitalink.so and lib/x86_64/libdigitalink.so.
+Changed common entries: none. No journal or recognition feature code/resource changes.

@@ -1,0 +1,21 @@
+.gradle/
+.kotlin/
+local.properties
+**/build/
+*.jks
+*.keystore
+.idea/
+# Signing credentials, local configuration, and packaged builds
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+keystore.properties
+signing.properties
+*.apk
+*.aab
+*.apks
+*.hprof
+.DS_Store

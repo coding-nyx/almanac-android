@@ -1,0 +1,15 @@
+app.papertrail.journal.ActivityLockReviewTest: 5 tests, 0 failures, 0 errors
+app.papertrail.journal.ui.InkRuntimeTest: 5 tests, 0 failures, 0 errors
+app.papertrail.journal.ActivityRuntimeTest: 4 tests, 0 failures, 0 errors
+app.papertrail.journal.data.RepositoryRuntimeTest: 6 tests, 0 failures, 0 errors
+app.papertrail.journal.data.JournalExportTest: 5 tests, 0 failures, 0 errors
+app.papertrail.journal.TranscriptionRuntimeTest: 5 tests, 0 failures, 0 errors
+app.papertrail.journal.CheckInScheduleTest: 8 tests, 0 failures, 0 errors
+app.papertrail.journal.CheckInRemindersRuntimeTest: 11 tests, 0 failures, 0 errors
+app.papertrail.journal.ui.InkThemeTest: 3 tests, 0 failures, 0 errors
+app.papertrail.journal.AppearanceRuntimeTest: 5 tests, 0 failures, 0 errors
+app.papertrail.journal.AppLockRuntimeTest: 7 tests, 0 failures, 0 errors
+app.papertrail.journal.data.JournalBackupTest: 21 tests, 0 failures, 0 errors
+app.papertrail.journal.PrivacyActivityRuntimeTest: 4 tests, 0 failures, 0 errors
+app.papertrail.journal.data.InkTranscriptTest: 8 tests, 0 failures, 0 errors
+{'tests': 97, 'failures': 0, 'errors': 0, 'skipped': 0}

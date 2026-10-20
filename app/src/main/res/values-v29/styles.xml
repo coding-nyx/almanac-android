@@ -1,0 +1,10 @@
+<resources>
+    <style name="AppTheme" parent="AppThemeBase">
+        <item name="android:navigationBarColor">#FDF8F6</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="AppThemeDark" parent="AppThemeDarkBase">
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
