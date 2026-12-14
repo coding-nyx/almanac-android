@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.Almanac" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/almanac_paper</item>
+    </style>
+    <color name="almanac_paper">#F7F4EC</color>
+</resources>

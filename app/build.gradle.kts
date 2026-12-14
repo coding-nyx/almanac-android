@@ -1,25 +1,104 @@
-plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.ksp)
+}
+
 android {
-    namespace = "app.papertrail.journal"
+    namespace = "app.almanac.journal"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
+
     useLibrary("android.test.runner", false)
     useLibrary("android.test.base", false)
     useLibrary("android.test.mock", false)
-    defaultConfig { applicationId = "app.papertrail.journal"; minSdk = 26; targetSdk = 35; versionCode = 4; versionName = "1.3"; testInstrumentationRunner = "android.test.InstrumentationTestRunner"
-        // Optional smaller phone build; omitted means the unchanged universal APK.
-        providers.gradleProperty("papertrailAbis").orNull?.let { value ->
+
+    defaultConfig {
+        applicationId = "app.almanac.journal"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        providers.gradleProperty("almanacAbis").orNull?.let { value ->
             val selected = value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-            require(selected.isNotEmpty() && selected.all { it in setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64") }) { "Unsupported papertrailAbis value" }
-            ndk { abiFilters.addAll(selected) }
+            require(selected.isNotEmpty() && selected.all { it in setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64") }) {
+                "Unsupported almanacAbis value: $value"
+            }
+            ndk {
+                abiFilters.addAll(selected)
+            }
         }
     }
-    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
-    testOptions { unitTests.isReturnDefaultValues = true; unitTests.isIncludeAndroidResources = true }
-    lint { abortOnError = true }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
+
+    lint {
+        abortOnError = true
+    }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
 }
-dependencies { implementation("com.google.mlkit:digital-ink-recognition:19.0.0"); testImplementation("junit:junit:4.13.2"); testImplementation("org.robolectric:robolectric:4.14.1"); testImplementation("org.json:json:20240303") }
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+dependencies {
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.ui.graphics)
+    implementation(libs.compose.material3)
+    implementation(libs.compose.icons)
+    implementation(libs.compose.tooling.preview)
+    implementation(libs.activity.compose)
+    implementation(libs.appcompat)
+    implementation(libs.lifecycle.runtime.compose)
+    implementation(libs.lifecycle.viewmodel.compose)
+    implementation(libs.navigation.compose)
+    implementation(libs.room.runtime)
+    implementation(libs.room.ktx)
+    ksp(libs.room.compiler)
+    implementation(libs.okhttp)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.work.runtime.ktx)
+    implementation(libs.biometric)
+    implementation(libs.mlkit.digital.ink)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.room.testing)
+    testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.work.testing)
+    testImplementation("org.json:json:20240303")
+}
 
 tasks.withType<Test>().configureEach {
     systemProperty("user.home", layout.buildDirectory.dir("test-home").get().asFile.apply { mkdirs() }.absolutePath)
