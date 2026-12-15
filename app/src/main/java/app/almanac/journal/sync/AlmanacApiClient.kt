@@ -123,6 +123,33 @@ class AlmanacApiClient(
         ) { Unit }
     }
 
+    suspend fun putVaultBlob(sha256: String, cipherBytes: ByteArray): Result<PutVaultBlobResponseDto> =
+        executeJson(
+            requestBuilder("/api/v3/vault/blobs/$sha256")
+                .put(cipherBytes.toRequestBody(OCTET_MEDIA_TYPE))
+                .build(),
+        ) { body -> SyncJson.decodeFromString<PutVaultBlobResponseDto>(body) }
+
+    suspend fun getVaultBlob(sha256: String): Result<ByteArray> = withContext(ioDispatcher) {
+        runCatching {
+            val req = requestBuilder("/api/v3/vault/blobs/$sha256").get().build()
+            client.newCall(req).execute().use { resp ->
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                if (!resp.isSuccessful) {
+                    throw parseHttpError(resp.code, bytes.toString(Charsets.UTF_8))
+                }
+                bytes
+            }
+        }
+    }
+
+    suspend fun refreshConnectorSnapshot(app: String): Result<Unit> =
+        executeJson(
+            requestBuilder("/api/v3/op/refresh_connector_snapshot")
+                .post("""{"app":"$app"}""".toRequestBody(JSON_MEDIA_TYPE))
+                .build(),
+        ) { Unit }
+
     private suspend fun <T> executeJson(
         request: Request,
         decode: (String) -> T,
@@ -149,6 +176,7 @@ class AlmanacApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
         private val CLEARTEXT_DEBUG_HOSTS = setOf("10.0.2.2", "127.0.0.1", "localhost")
     }
 }

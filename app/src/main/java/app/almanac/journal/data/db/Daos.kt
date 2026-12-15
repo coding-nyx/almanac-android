@@ -153,3 +153,84 @@ interface SyncDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSyncState(state: SyncStateEntity)
 }
+
+@Dao
+interface SoulRecordDao {
+    @Query("SELECT * FROM soul_records WHERE deletedAt IS NULL ORDER BY pinned DESC, updatedAt DESC")
+    fun observeAllActive(): Flow<List<SoulRecordEntity>>
+
+    @Query("SELECT * FROM soul_records WHERE deletedAt IS NULL ORDER BY pinned DESC, updatedAt DESC")
+    suspend fun getAllActive(): List<SoulRecordEntity>
+
+    @Query("SELECT * FROM soul_records WHERE id = :id")
+    suspend fun getRaw(id: String): SoulRecordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(record: SoulRecordEntity)
+
+    @RawQuery(observedEntities = [SoulRecordEntity::class])
+    fun searchFts(query: SupportSQLiteQuery): Flow<List<SoulRecordEntity>>
+}
+
+@Dao
+interface ExternalLinkDao {
+    @Query("SELECT * FROM external_links WHERE deletedAt IS NULL ORDER BY updatedAt DESC")
+    fun observeAllActive(): Flow<List<ExternalLinkEntity>>
+
+    @Query("SELECT * FROM external_links WHERE sourceType = :sourceType AND sourceId = :sourceId AND deletedAt IS NULL ORDER BY app ASC, label ASC")
+    fun observeForSource(sourceType: String, sourceId: String): Flow<List<ExternalLinkEntity>>
+
+    @Query("SELECT * FROM external_links WHERE id = :id")
+    suspend fun get(id: String): ExternalLinkEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(link: ExternalLinkEntity)
+}
+
+@Dao
+interface VaultDao {
+    @Query("SELECT * FROM vault_keyring WHERE id = 1")
+    fun observeKeyring(): Flow<VaultKeyringEntity?>
+
+    @Query("SELECT * FROM vault_keyring WHERE id = 1")
+    suspend fun getKeyring(): VaultKeyringEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertKeyring(keyring: VaultKeyringEntity)
+
+    @Query("SELECT * FROM vault_items WHERE deletedAt IS NULL ORDER BY starred DESC, updatedAt DESC")
+    fun observeActiveItems(): Flow<List<VaultItemEntity>>
+
+    @Query("SELECT * FROM vault_items WHERE id = :id")
+    suspend fun getItem(id: String): VaultItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertItem(item: VaultItemEntity)
+
+    @Query("SELECT * FROM vault_blobs WHERE sha256 = :sha256")
+    suspend fun getBlob(sha256: String): VaultBlobEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBlobIgnore(blob: VaultBlobEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBlob(blob: VaultBlobEntity)
+
+    @Query("SELECT * FROM vault_blobs WHERE syncedToServer = 0")
+    suspend fun unsyncedBlobs(): List<VaultBlobEntity>
+
+    @Query("UPDATE vault_blobs SET syncedToServer = :synced WHERE sha256 = :sha256")
+    suspend fun setBlobSynced(sha256: String, synced: Boolean)
+}
+
+@Dao
+interface ConnectorSnapshotDao {
+    @Query("SELECT * FROM connector_snapshots ORDER BY app ASC")
+    fun observeAll(): Flow<List<ConnectorSnapshotEntity>>
+
+    @Query("SELECT * FROM connector_snapshots WHERE app = :app")
+    suspend fun get(app: String): ConnectorSnapshotEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(snapshot: ConnectorSnapshotEntity)
+}

@@ -66,6 +66,7 @@ class MainActivity : FragmentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_PAUSE -> container.appLockManager.lock()
+                        Lifecycle.Event.ON_STOP -> container.vaultSessionManager.lock()
                         Lifecycle.Event.ON_RESUME -> {
                             CheckInReminders.reschedule(this@MainActivity)
                             if (container.configStore.config.value.isConfigured) {

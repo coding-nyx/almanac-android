@@ -202,3 +202,139 @@ data class SyncStateEntity(
     val lastSyncedAt: Long? = null,
     val lastError: String? = null,
 )
+
+enum class SoulDirtyChannel(val wire: String) {
+    CONTENT("content"),
+    META("meta"),
+    ;
+
+    companion object {
+        fun parseCsv(csv: String): Set<SoulDirtyChannel> =
+            csv.split(',')
+                .mapNotNull { token -> entries.firstOrNull { it.wire == token.trim() } }
+                .toSet()
+
+        fun formatCsv(channels: Set<SoulDirtyChannel>): String =
+            entries.filter { it in channels }.joinToString(",") { it.wire }
+    }
+}
+
+@Entity(
+    tableName = "soul_records",
+    indices = [
+        Index(value = ["domain", "scope"]),
+        Index(value = ["pinned"]),
+    ],
+)
+data class SoulRecordEntity(
+    @PrimaryKey val id: String,
+    val domain: String,
+    val kind: String,
+    val scope: String = "personal",
+    val title: String,
+    val summary: String = "",
+    val bodyMarkdown: String = "",
+    val attributesJson: String = "{}",
+    val tagsJson: String = "[]",
+    val status: String = "active",
+    val confidence: String = "self",
+    val pinned: Boolean = false,
+    val aiVisibility: String = "public_to_ai",
+    val effectiveFrom: String? = null,
+    val effectiveTo: String? = null,
+    val conflictOfId: String? = null,
+    val contentRev: Int = 1,
+    val metaRev: Int = 1,
+    val serverRevision: Long = 0,
+    val baseRevision: Long = 0,
+    val dirtyChannels: String = "",
+    val syncState: String = EntryEntity.SYNC_PENDING_UPSERT,
+    val source: String = "android",
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long? = null,
+)
+
+@Entity(
+    tableName = "external_links",
+    indices = [
+        Index(value = ["sourceType", "sourceId"]),
+        Index(value = ["app", "entityType"]),
+    ],
+)
+data class ExternalLinkEntity(
+    @PrimaryKey val id: String,
+    val sourceType: String,
+    val sourceId: String,
+    val app: String,
+    val entityType: String,
+    val externalId: String,
+    val label: String,
+    val urlPath: String = "",
+    val metadataJson: String = "{}",
+    val notes: String = "",
+    val revision: Long = 0,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long? = null,
+    val syncState: String = EntryEntity.SYNC_PENDING_UPSERT,
+)
+
+@Entity(tableName = "vault_keyring")
+data class VaultKeyringEntity(
+    @PrimaryKey val id: Int = 1,
+    val version: Int = 1,
+    val kdf: String = "pbkdf2-sha256",
+    val kdfIterations: Int = 310_000,
+    val saltB64: String,
+    val wrappedVmkB64: String,
+    val vmkNonceB64: String,
+    val keyCheckB64: String,
+    val keyCheckNonceB64: String,
+    val recoverySaltB64: String,
+    val recoveryWrappedVmkB64: String,
+    val recoveryNonceB64: String,
+    val revision: Long = 0,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val syncState: String = EntryEntity.SYNC_PENDING_UPSERT,
+)
+
+@Entity(
+    tableName = "vault_items",
+    indices = [Index(value = ["category"])],
+)
+data class VaultItemEntity(
+    @PrimaryKey val id: String,
+    val category: String,
+    val scope: String = "personal",
+    val starred: Boolean = false,
+    val expiresOn: String? = null,
+    val encryptedEnvelopeJson: String,
+    val attachmentFingerprintsJson: String = "[]",
+    val conflictOfId: String? = null,
+    val revision: Long = 0,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long? = null,
+    val syncState: String = EntryEntity.SYNC_PENDING_UPSERT,
+)
+
+@Entity(tableName = "vault_blobs")
+data class VaultBlobEntity(
+    @PrimaryKey val sha256: String,
+    val localPath: String,
+    val byteSize: Int,
+    val syncedToServer: Boolean,
+    val createdAt: Long,
+)
+
+@Entity(tableName = "connector_snapshots")
+data class ConnectorSnapshotEntity(
+    @PrimaryKey val app: String,
+    val status: String,
+    val summaryJson: String,
+    val errorMessage: String? = null,
+    val fetchedAt: Long,
+    val updatedAt: Long,
+)

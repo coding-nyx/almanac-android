@@ -22,7 +22,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,6 +45,8 @@ import app.almanac.journal.security.SecureWindowEffect
 import app.almanac.journal.ui.theme.LocalAlmanacExtras
 
 enum class MoreDestination {
+    SOUL,
+    VAULT,
     OPEN_LOOPS_INBOX,
     SEARCH,
     REVIEWS_MEMORIES,
@@ -98,6 +102,43 @@ fun MoreBentoHubSheet(
                     text = "On-Device · Private",
                     style = MaterialTheme.typography.labelMedium,
                     color = extras.accentLock,
+                )
+            }
+
+            // 0. Hero Soul & Zero-Knowledge Vault 2-col row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                BentoCard(
+                    icon = Icons.Default.Fingerprint,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    accentContainer = MaterialTheme.colorScheme.primaryContainer,
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f),
+                    title = "User Soul",
+                    subtitle = "SOUL.md · Sapphire · Tally",
+                    compact = true,
+                    trailingChevron = false,
+                    onClick = { onSelect(MoreDestination.SOUL) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+                BentoCard(
+                    icon = Icons.Default.Lock,
+                    accentColor = extras.accentLock,
+                    accentContainer = extras.accentLockContainer,
+                    borderColor = extras.accentLockBorder,
+                    title = "Personal Vault",
+                    subtitle = "Zero-Knowledge · E2EE",
+                    compact = true,
+                    trailingChevron = false,
+                    onClick = { onSelect(MoreDestination.VAULT) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
                 )
             }
 

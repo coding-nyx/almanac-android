@@ -37,7 +37,11 @@ import app.almanac.journal.ui.search.SearchScreen
 import app.almanac.journal.ui.search.SearchViewModel
 import app.almanac.journal.ui.settings.SettingsScreen
 import app.almanac.journal.ui.settings.SettingsViewModel
+import app.almanac.journal.ui.soul.SoulScreen
+import app.almanac.journal.ui.soul.SoulViewModel
 import app.almanac.journal.ui.theme.AppearancePrefs
+import app.almanac.journal.ui.vault.VaultScreen
+import app.almanac.journal.ui.vault.VaultViewModel
 import java.time.LocalDate
 
 private object Routes {
@@ -45,6 +49,8 @@ private object Routes {
     const val SEARCH = "search"
     const val REVIEWS = "reviews"
     const val SETTINGS = "settings"
+    const val SOUL = "soul"
+    const val VAULT = "vault"
     const val EDITOR = "editor?entryId={entryId}&date={date}"
 }
 
@@ -60,7 +66,7 @@ fun AlmanacNav(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
-    val showDockChrome = currentRoute in setOf(Routes.HOME, Routes.SEARCH, Routes.REVIEWS, Routes.SETTINGS)
+    val showDockChrome = currentRoute in setOf(Routes.HOME, Routes.SEARCH, Routes.REVIEWS, Routes.SETTINGS, Routes.SOUL)
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var reviewsInitialTab by remember { mutableIntStateOf(0) }
@@ -100,6 +106,7 @@ fun AlmanacNav(
             if (showDockChrome && useRail) {
                 DetachedFloatingRail(
                     activeTab = activeDockTab,
+                    isSoulActive = currentRoute == Routes.SOUL,
                     isMoreOpen = showMoreSheet,
                     hasLiveIndicator = hasLiveIndicator,
                     onSelectTab = { tab ->
@@ -111,6 +118,10 @@ fun AlmanacNav(
                                 navigateTopLevel(Routes.REVIEWS)
                             }
                         }
+                    },
+                    onSoulPressed = {
+                        showMoreSheet = false
+                        navigateTopLevel(Routes.SOUL)
                     },
                     onMorePressed = { showMoreSheet = true },
                     onComposePressed = { navController.navigate("editor?date=$currentHomeDate") },
@@ -145,6 +156,7 @@ fun AlmanacNav(
                                 reviewsInitialTab = 1
                                 navigateTopLevel(Routes.REVIEWS)
                             },
+                            onOpenSoul = { navigateTopLevel(Routes.SOUL) },
                         )
                     }
 
@@ -176,6 +188,27 @@ fun AlmanacNav(
                             },
                         )
                         SettingsScreen(viewModel = vm)
+                    }
+
+                    composable(Routes.SOUL) {
+                        val vm: SoulViewModel = viewModel(
+                            factory = singleVmFactory { container.createSoulViewModel() },
+                        )
+                        SoulScreen(
+                            viewModel = vm,
+                            lockEnabled = lockEnabled,
+                            onOpenVault = { navController.navigate(Routes.VAULT) },
+                        )
+                    }
+
+                    composable(Routes.VAULT) {
+                        val vm: VaultViewModel = viewModel(
+                            factory = singleVmFactory { container.createVaultViewModel() },
+                        )
+                        VaultScreen(
+                            viewModel = vm,
+                            onNavigateBack = { navController.popBackStack() },
+                        )
                     }
 
                     composable(
@@ -249,6 +282,8 @@ fun AlmanacNav(
             onSelect = { dest ->
                 showMoreSheet = false
                 when (dest) {
+                    MoreDestination.SOUL -> navigateTopLevel(Routes.SOUL)
+                    MoreDestination.VAULT -> navController.navigate(Routes.VAULT)
                     MoreDestination.OPEN_LOOPS_INBOX -> {
                         reviewsInitialTab = if (pendingProposals.isNotEmpty()) 2 else 1
                         navigateTopLevel(Routes.REVIEWS)

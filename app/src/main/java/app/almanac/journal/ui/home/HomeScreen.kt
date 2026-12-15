@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -85,6 +86,7 @@ fun HomeScreen(
     onOpenSearch: () -> Unit,
     onOpenInbox: () -> Unit,
     onOpenLoops: () -> Unit,
+    onOpenSoul: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -138,6 +140,23 @@ fun HomeScreen(
                         lastError = state.syncState?.lastError,
                         lastSyncedAt = state.syncState?.lastSyncedAt,
                     )
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button, onClick = onOpenSoul)
+                            .semantics { contentDescription = "User Soul and Vault" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Default.Fingerprint,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .size(40.dp)

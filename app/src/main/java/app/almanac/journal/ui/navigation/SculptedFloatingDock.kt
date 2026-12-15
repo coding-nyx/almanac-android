@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.EventNote
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -284,9 +285,11 @@ private fun CapsuleTabButton(
 @Composable
 fun DetachedFloatingRail(
     activeTab: DockTab?,
+    isSoulActive: Boolean = false,
     isMoreOpen: Boolean,
     hasLiveIndicator: Boolean,
     onSelectTab: (DockTab) -> Unit,
+    onSoulPressed: () -> Unit = {},
     onMorePressed: () -> Unit,
     onComposePressed: () -> Unit,
     modifier: Modifier = Modifier,
@@ -360,6 +363,15 @@ fun DetachedFloatingRail(
                 label = "Reviews",
                 selected = activeTab == DockTab.REVIEWS && !isMoreOpen,
                 onClick = { onSelectTab(DockTab.REVIEWS) },
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            RailButton(
+                icon = Icons.Default.Fingerprint,
+                label = "User Soul",
+                selected = isSoulActive && !isMoreOpen,
+                onClick = onSoulPressed,
             )
 
             Spacer(Modifier.weight(1f))

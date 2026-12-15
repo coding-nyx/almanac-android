@@ -3,6 +3,8 @@ package app.almanac.journal
 import android.app.Application
 import android.content.Context
 import app.almanac.journal.data.JournalRepository
+import app.almanac.journal.data.SoulRepository
+import app.almanac.journal.data.VaultRepository
 import app.almanac.journal.data.db.AlmanacDatabase
 import app.almanac.journal.ink.MlKitInkTranscriber
 import app.almanac.journal.ink.SharedPreferencesConsentStore
@@ -17,13 +19,19 @@ import app.almanac.journal.ui.home.HomeViewModel
 import app.almanac.journal.ui.reviews.ReviewsViewModel
 import app.almanac.journal.ui.search.SearchViewModel
 import app.almanac.journal.ui.settings.SettingsViewModel
+import app.almanac.journal.ui.soul.SoulViewModel
 import app.almanac.journal.ui.theme.AppearancePrefs
+import app.almanac.journal.ui.vault.VaultViewModel
+import app.almanac.journal.vault.VaultSessionManager
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     val database: AlmanacDatabase by lazy { AlmanacDatabase.build(appContext) }
     val repository: JournalRepository by lazy { JournalRepository(database) }
+    val soulRepository: SoulRepository by lazy { SoulRepository(database) }
+    val vaultSessionManager: VaultSessionManager by lazy { VaultSessionManager(appContext) }
+    val vaultRepository: VaultRepository by lazy { VaultRepository(appContext, database, vaultSessionManager) }
     val configStore: SecureConfigStore by lazy { SecureConfigStore(appContext) }
     val apiClient: AlmanacApiClient by lazy { AlmanacApiClient(configStore) }
     val syncEngine: SyncEngine by lazy { SyncEngine(database, repository, apiClient, configStore) }
@@ -77,6 +85,22 @@ class AppContainer(context: Context) {
             appLockManager = appLockManager,
             transcriptionController = transcriptionController,
             onAppearanceChanged = onAppearanceChanged,
+        )
+
+    fun createSoulViewModel(): SoulViewModel =
+        SoulViewModel(
+            repo = soulRepository,
+            api = apiClient,
+            syncEngine = syncEngine,
+            onSyncRequested = ::scheduleSyncSoon,
+        )
+
+    fun createVaultViewModel(): VaultViewModel =
+        VaultViewModel(
+            repo = vaultRepository,
+            session = vaultSessionManager,
+            api = apiClient,
+            onSyncRequested = ::scheduleSyncSoon,
         )
 }
 

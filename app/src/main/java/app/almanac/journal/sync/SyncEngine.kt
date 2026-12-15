@@ -3,25 +3,35 @@ package app.almanac.journal.sync
 import androidx.room.withTransaction
 import app.almanac.journal.data.JournalRepository
 import app.almanac.journal.data.db.AlmanacDatabase
+import app.almanac.journal.data.db.ConnectorSnapshotEntity
 import app.almanac.journal.data.db.DirtyChannel
 import app.almanac.journal.data.db.EntryEntity
 import app.almanac.journal.data.db.EntryTagEntity
+import app.almanac.journal.data.db.ExternalLinkEntity
 import app.almanac.journal.data.db.InkBlobEntity
 import app.almanac.journal.data.db.OpenLoopEntity
 import app.almanac.journal.data.db.ProposalEntity
 import app.almanac.journal.data.db.ReviewEntity
+import app.almanac.journal.data.db.SoulDirtyChannel
+import app.almanac.journal.data.db.SoulRecordEntity
 import app.almanac.journal.data.db.SyncOutboxEntity
 import app.almanac.journal.data.db.SyncStateEntity
+import app.almanac.journal.data.db.VaultItemEntity
+import app.almanac.journal.data.db.VaultKeyringEntity
 import app.almanac.journal.ink.InkDocument
 import app.almanac.journal.ink.InkFingerprint
 import app.almanac.journal.ink.InkJson
 import app.almanac.journal.ink.InkValidator
 import app.almanac.journal.security.SecureConfigStore
+import app.almanac.journal.vault.VaultEncryptedEnvelope
+import app.almanac.journal.vault.VaultJson
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import java.io.File
 import java.util.UUID
 
 sealed interface SyncOutcome {
@@ -48,12 +58,20 @@ class SyncEngine(
         var conflicts = 0
 
         try {
-            // 1. Upload all unsynced ink blobs before pushing any entry referencing them.
+            // 1. Upload all unsynced ink blobs and encrypted vault blobs before pushing mutations.
             val unsyncedBlobs = db.inkBlobDao().unsynced()
             for (blob in unsyncedBlobs) {
                 val res = api.putInk(blob.fingerprint, blob.payloadJson.toByteArray(Charsets.UTF_8))
                 res.getOrElse { return mapFailure(it) }
                 db.inkBlobDao().setSynced(blob.fingerprint, true)
+            }
+            val unsyncedVaultBlobs = db.vaultDao().unsyncedBlobs()
+            for (vBlob in unsyncedVaultBlobs) {
+                val file = File(vBlob.localPath)
+                if (!file.exists()) continue
+                val res = api.putVaultBlob(vBlob.sha256, file.readBytes())
+                res.getOrElse { return mapFailure(it) }
+                db.vaultDao().setBlobSynced(vBlob.sha256, true)
             }
 
             // 2. Push outbox mutations in batches of 50.
@@ -101,6 +119,16 @@ class SyncEngine(
                                 if (code == "missing_ink_blob" && outbox?.entityType == "entry") {
                                     db.entryDao().getRaw(outbox.entityId)?.inkFingerprint?.let { fp ->
                                         missingBlobFingerprints += fp
+                                    }
+                                }
+                                if (code == "missing_vault_blob" && outbox?.entityType == "vault_item") {
+                                    db.vaultDao().getItem(outbox.entityId)?.let { vi ->
+                                        val fps = runCatching {
+                                            SyncJson.decodeFromString<List<String>>(vi.attachmentFingerprintsJson)
+                                        }.getOrDefault(emptyList())
+                                        for (fp in fps) {
+                                            db.vaultDao().setBlobSynced(fp, false)
+                                        }
                                     }
                                 }
                                 fatalRejectedError = msg
@@ -167,6 +195,26 @@ class SyncEngine(
                     }
                     for (dto in page.proposals) {
                         db.proposalDao().upsert(dto.toEntity())
+                        pulled++
+                    }
+                    for (dto in page.soulRecords) {
+                        if (applyPulledSoulRecord(dto)) conflicts++
+                        pulled++
+                    }
+                    for (dto in page.externalLinks) {
+                        applyPulledExternalLink(dto)
+                        pulled++
+                    }
+                    page.vaultKeyring?.let { kr ->
+                        db.vaultDao().upsertKeyring(kr.toEntity())
+                        pulled++
+                    }
+                    for (dto in page.vaultItems) {
+                        if (applyPulledVaultItem(dto)) conflicts++
+                        pulled++
+                    }
+                    for (dto in page.connectorSnapshots) {
+                        db.connectorSnapshotDao().upsert(dto.toEntity())
                         pulled++
                     }
                     cursor = page.cursor
@@ -282,6 +330,116 @@ class SyncEngine(
                     payload = SyncJson.encodeToJsonElement(payload),
                 )
             }
+            "soul_record" -> {
+                val rec = db.soulRecordDao().getRaw(outbox.entityId) ?: return null
+                val channels = SoulDirtyChannel.parseCsv(outbox.changedChannels)
+                    .ifEmpty { setOf(SoulDirtyChannel.CONTENT, SoulDirtyChannel.META) }
+                    .map { it.wire }
+                val attrs = runCatching { SyncJson.decodeFromString<JsonObject>(rec.attributesJson) }
+                    .getOrDefault(JsonObject(emptyMap()))
+                val tags = runCatching { SyncJson.decodeFromString<List<String>>(rec.tagsJson) }
+                    .getOrDefault(emptyList())
+                val payload = SoulRecordPushPayloadDto(
+                    domain = rec.domain,
+                    kind = rec.kind,
+                    scope = rec.scope,
+                    title = rec.title,
+                    summary = rec.summary,
+                    bodyMarkdown = rec.bodyMarkdown,
+                    attributes = attrs,
+                    tags = tags,
+                    status = rec.status,
+                    confidence = rec.confidence,
+                    pinned = rec.pinned,
+                    aiVisibility = rec.aiVisibility,
+                    effectiveFrom = rec.effectiveFrom,
+                    effectiveTo = rec.effectiveTo,
+                    createdAt = IsoTime.toIsoUtc(rec.createdAt),
+                    updatedAt = IsoTime.toIsoUtc(rec.updatedAt),
+                    deletedAt = rec.deletedAt?.let { IsoTime.toIsoUtc(it) },
+                )
+                SyncPushMutationDto(
+                    mutationId = outbox.mutationId,
+                    entity = "soul_record",
+                    id = rec.id,
+                    baseRevision = rec.baseRevision,
+                    dirtyChannels = channels,
+                    payload = SyncJson.encodeToJsonElement(payload),
+                )
+            }
+            "external_link" -> {
+                val link = db.externalLinkDao().get(outbox.entityId) ?: return null
+                val meta = runCatching { SyncJson.decodeFromString<JsonObject>(link.metadataJson) }
+                    .getOrDefault(JsonObject(emptyMap()))
+                val payload = ExternalLinkPushPayloadDto(
+                    sourceType = link.sourceType,
+                    sourceId = link.sourceId,
+                    app = link.app,
+                    entityType = link.entityType,
+                    externalId = link.externalId,
+                    label = link.label,
+                    urlPath = link.urlPath,
+                    metadata = meta,
+                    notes = link.notes,
+                    createdAt = IsoTime.toIsoUtc(link.createdAt),
+                    updatedAt = IsoTime.toIsoUtc(link.updatedAt),
+                    deletedAt = link.deletedAt?.let { IsoTime.toIsoUtc(it) },
+                )
+                SyncPushMutationDto(
+                    mutationId = outbox.mutationId,
+                    entity = "external_link",
+                    id = link.id,
+                    baseRevision = link.revision,
+                    payload = SyncJson.encodeToJsonElement(payload),
+                )
+            }
+            "vault_keyring" -> {
+                val kr = db.vaultDao().getKeyring() ?: return null
+                val payload = VaultKeyringPushPayloadDto(
+                    version = kr.version,
+                    kdf = kr.kdf,
+                    kdfIterations = kr.kdfIterations,
+                    saltB64 = kr.saltB64,
+                    wrappedVmkB64 = kr.wrappedVmkB64,
+                    vmkNonceB64 = kr.vmkNonceB64,
+                    keyCheckB64 = kr.keyCheckB64,
+                    keyCheckNonceB64 = kr.keyCheckNonceB64,
+                    recoverySaltB64 = kr.recoverySaltB64,
+                    recoveryWrappedVmkB64 = kr.recoveryWrappedVmkB64,
+                    recoveryNonceB64 = kr.recoveryNonceB64,
+                )
+                SyncPushMutationDto(
+                    mutationId = outbox.mutationId,
+                    entity = "vault_keyring",
+                    id = "keyring",
+                    baseRevision = kr.revision,
+                    payload = SyncJson.encodeToJsonElement(payload),
+                )
+            }
+            "vault_item" -> {
+                val vi = db.vaultDao().getItem(outbox.entityId) ?: return null
+                val env = VaultJson.decodeFromString<VaultEncryptedEnvelope>(vi.encryptedEnvelopeJson)
+                val fps = runCatching { SyncJson.decodeFromString<List<String>>(vi.attachmentFingerprintsJson) }
+                    .getOrDefault(emptyList())
+                val payload = VaultItemPushPayloadDto(
+                    category = vi.category,
+                    scope = vi.scope,
+                    starred = vi.starred,
+                    expiresOn = vi.expiresOn,
+                    encryptedEnvelope = env,
+                    attachmentFingerprints = fps,
+                    createdAt = IsoTime.toIsoUtc(vi.createdAt),
+                    updatedAt = IsoTime.toIsoUtc(vi.updatedAt),
+                    deletedAt = vi.deletedAt?.let { IsoTime.toIsoUtc(it) },
+                )
+                SyncPushMutationDto(
+                    mutationId = outbox.mutationId,
+                    entity = "vault_item",
+                    id = vi.id,
+                    baseRevision = vi.revision,
+                    payload = SyncJson.encodeToJsonElement(payload),
+                )
+            }
             else -> null
         }
     }
@@ -301,6 +459,22 @@ class SyncEngine(
                 val dto = SyncJson.decodeFromJsonElement<SyncReviewDto>(recordJson)
                 db.reviewDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
             }
+            "soul_record" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncSoulRecordDto>(recordJson)
+                db.soulRecordDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+            }
+            "external_link" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncExternalLinkDto>(recordJson)
+                db.externalLinkDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+            }
+            "vault_keyring" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncVaultKeyringDto>(recordJson)
+                db.vaultDao().upsertKeyring(dto.toEntity())
+            }
+            "vault_item" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncVaultItemDto>(recordJson)
+                db.vaultDao().upsertItem(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+            }
         }
     }
 
@@ -313,6 +487,14 @@ class SyncEngine(
             "review" -> {
                 val dto = SyncJson.decodeFromJsonElement<SyncReviewDto>(copyJson)
                 db.reviewDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_CONFLICT))
+            }
+            "soul_record" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncSoulRecordDto>(copyJson)
+                db.soulRecordDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_CONFLICT))
+            }
+            "vault_item" -> {
+                val dto = SyncJson.decodeFromJsonElement<SyncVaultItemDto>(copyJson)
+                db.vaultDao().upsertItem(dto.toEntity(syncState = EntryEntity.SYNC_CONFLICT))
             }
         }
     }
@@ -506,6 +688,184 @@ class SyncEngine(
         status = status,
         source = source,
         createdAt = IsoTime.fromIsoUtc(createdAt),
+        updatedAt = IsoTime.fromIsoUtc(updatedAt),
+    )
+
+    private suspend fun applyPulledSoulRecord(dto: SyncSoulRecordDto): Boolean {
+        val local = db.soulRecordDao().getRaw(dto.id)
+        if (local == null || local.syncState == EntryEntity.SYNC_SYNCED || local.dirtyChannels.isBlank()) {
+            val state = if (dto.conflictOfId != null) EntryEntity.SYNC_CONFLICT else EntryEntity.SYNC_SYNCED
+            db.soulRecordDao().upsert(dto.toEntity(syncState = state))
+            return dto.conflictOfId != null
+        }
+        val localDirty = SoulDirtyChannel.parseCsv(local.dirtyChannels)
+        val remoteDirty = buildSet {
+            if (dto.channelRevs.content > local.contentRev) add(SoulDirtyChannel.CONTENT)
+            if (dto.channelRevs.meta > local.metaRev) add(SoulDirtyChannel.META)
+        }
+        val deleteOverlap = (local.deletedAt != null) xor (dto.deletedAt != null)
+        val overlap = (localDirty intersect remoteDirty).isNotEmpty() || deleteOverlap
+        if (!overlap) {
+            val merged = local.copy(
+                title = if (SoulDirtyChannel.CONTENT in localDirty) local.title else dto.title,
+                summary = if (SoulDirtyChannel.CONTENT in localDirty) local.summary else dto.summary,
+                bodyMarkdown = if (SoulDirtyChannel.CONTENT in localDirty) local.bodyMarkdown else dto.bodyMarkdown,
+                attributesJson = if (SoulDirtyChannel.CONTENT in localDirty) local.attributesJson else SyncJson.encodeToString(dto.attributes),
+                domain = if (SoulDirtyChannel.META in localDirty) local.domain else dto.domain,
+                kind = if (SoulDirtyChannel.META in localDirty) local.kind else dto.kind,
+                scope = if (SoulDirtyChannel.META in localDirty) local.scope else dto.scope,
+                tagsJson = if (SoulDirtyChannel.META in localDirty) local.tagsJson else SyncJson.encodeToString(dto.tags),
+                status = if (SoulDirtyChannel.META in localDirty) local.status else dto.status,
+                confidence = if (SoulDirtyChannel.META in localDirty) local.confidence else dto.confidence,
+                pinned = if (SoulDirtyChannel.META in localDirty) local.pinned else dto.pinned,
+                aiVisibility = if (SoulDirtyChannel.META in localDirty) local.aiVisibility else dto.aiVisibility,
+                effectiveFrom = if (SoulDirtyChannel.META in localDirty) local.effectiveFrom else dto.effectiveFrom,
+                effectiveTo = if (SoulDirtyChannel.META in localDirty) local.effectiveTo else dto.effectiveTo,
+                serverRevision = dto.revision,
+                baseRevision = dto.revision,
+                contentRev = dto.channelRevs.content,
+                metaRev = dto.channelRevs.meta,
+            )
+            db.soulRecordDao().upsert(merged)
+            return false
+        }
+        val conflictId = UUID.randomUUID().toString()
+        db.soulRecordDao().upsert(
+            local.copy(
+                id = conflictId,
+                title = if (local.title.endsWith("(Conflict copy)")) local.title else "${local.title} (Conflict copy)",
+                conflictOfId = dto.id,
+                deletedAt = null,
+                serverRevision = 0,
+                baseRevision = 0,
+                syncState = EntryEntity.SYNC_CONFLICT,
+                dirtyChannels = "content,meta",
+            ),
+        )
+        db.syncDao().deleteOutboxForEntity("soul_record", local.id)
+        db.soulRecordDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+        return true
+    }
+
+    private suspend fun applyPulledExternalLink(dto: SyncExternalLinkDto) {
+        val local = db.externalLinkDao().get(dto.id)
+        val remoteUpdated = IsoTime.fromIsoUtc(dto.updatedAt)
+        if (local != null && local.syncState != EntryEntity.SYNC_SYNCED && local.updatedAt > remoteUpdated) {
+            return
+        }
+        db.externalLinkDao().upsert(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+    }
+
+    private suspend fun applyPulledVaultItem(dto: SyncVaultItemDto): Boolean {
+        val local = db.vaultDao().getItem(dto.id)
+        if (local != null && local.syncState != EntryEntity.SYNC_SYNCED && local.revision < dto.revision) {
+            val copyId = UUID.randomUUID().toString()
+            db.vaultDao().upsertItem(
+                local.copy(
+                    id = copyId,
+                    conflictOfId = dto.id,
+                    deletedAt = null,
+                    revision = 0,
+                    syncState = EntryEntity.SYNC_CONFLICT,
+                ),
+            )
+            db.syncDao().deleteOutboxForEntity("vault_item", local.id)
+            db.vaultDao().upsertItem(dto.toEntity(syncState = EntryEntity.SYNC_SYNCED))
+            return true
+        }
+        val state = if (dto.conflictOfId != null) EntryEntity.SYNC_CONFLICT else EntryEntity.SYNC_SYNCED
+        db.vaultDao().upsertItem(dto.toEntity(syncState = state))
+        return dto.conflictOfId != null
+    }
+
+    private fun SyncSoulRecordDto.toEntity(syncState: String): SoulRecordEntity = SoulRecordEntity(
+        id = id,
+        domain = domain,
+        kind = kind,
+        scope = scope,
+        title = title,
+        summary = summary,
+        bodyMarkdown = bodyMarkdown,
+        attributesJson = SyncJson.encodeToString(attributes),
+        tagsJson = SyncJson.encodeToString(tags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().sorted()),
+        status = status,
+        confidence = confidence,
+        pinned = pinned,
+        aiVisibility = aiVisibility,
+        effectiveFrom = effectiveFrom,
+        effectiveTo = effectiveTo,
+        conflictOfId = conflictOfId,
+        contentRev = channelRevs.content,
+        metaRev = channelRevs.meta,
+        serverRevision = revision,
+        baseRevision = revision,
+        dirtyChannels = "",
+        syncState = syncState,
+        source = source,
+        createdAt = IsoTime.fromIsoUtc(createdAt),
+        updatedAt = IsoTime.fromIsoUtc(updatedAt),
+        deletedAt = deletedAt?.let { IsoTime.fromIsoUtc(it) },
+    )
+
+    private fun SyncExternalLinkDto.toEntity(syncState: String): ExternalLinkEntity = ExternalLinkEntity(
+        id = id,
+        sourceType = sourceType,
+        sourceId = sourceId,
+        app = app,
+        entityType = entityType,
+        externalId = externalId,
+        label = label,
+        urlPath = urlPath,
+        metadataJson = SyncJson.encodeToString(metadata),
+        notes = notes,
+        revision = revision,
+        createdAt = IsoTime.fromIsoUtc(createdAt),
+        updatedAt = IsoTime.fromIsoUtc(updatedAt),
+        deletedAt = deletedAt?.let { IsoTime.fromIsoUtc(it) },
+        syncState = syncState,
+    )
+
+    private fun SyncVaultKeyringDto.toEntity(): VaultKeyringEntity = VaultKeyringEntity(
+        id = 1,
+        version = version,
+        kdf = kdf,
+        kdfIterations = kdfIterations,
+        saltB64 = saltB64,
+        wrappedVmkB64 = wrappedVmkB64,
+        vmkNonceB64 = vmkNonceB64,
+        keyCheckB64 = keyCheckB64,
+        keyCheckNonceB64 = keyCheckNonceB64,
+        recoverySaltB64 = recoverySaltB64,
+        recoveryWrappedVmkB64 = recoveryWrappedVmkB64,
+        recoveryNonceB64 = recoveryNonceB64,
+        revision = revision,
+        createdAt = IsoTime.fromIsoUtc(createdAt),
+        updatedAt = IsoTime.fromIsoUtc(updatedAt),
+        syncState = EntryEntity.SYNC_SYNCED,
+    )
+
+    private fun SyncVaultItemDto.toEntity(syncState: String): VaultItemEntity = VaultItemEntity(
+        id = id,
+        category = category,
+        scope = scope,
+        starred = starred,
+        expiresOn = expiresOn,
+        encryptedEnvelopeJson = VaultJson.encodeToString(encryptedEnvelope),
+        attachmentFingerprintsJson = SyncJson.encodeToString(attachmentFingerprints),
+        conflictOfId = conflictOfId,
+        revision = revision,
+        createdAt = IsoTime.fromIsoUtc(createdAt),
+        updatedAt = IsoTime.fromIsoUtc(updatedAt),
+        deletedAt = deletedAt?.let { IsoTime.fromIsoUtc(it) },
+        syncState = syncState,
+    )
+
+    private fun SyncConnectorSnapshotDto.toEntity(): ConnectorSnapshotEntity = ConnectorSnapshotEntity(
+        app = app,
+        status = status,
+        summaryJson = SyncJson.encodeToString(summary),
+        errorMessage = errorMessage,
+        fetchedAt = IsoTime.fromIsoUtc(fetchedAt),
         updatedAt = IsoTime.fromIsoUtc(updatedAt),
     )
 

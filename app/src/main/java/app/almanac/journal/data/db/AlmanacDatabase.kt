@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteException
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
@@ -17,8 +18,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ProposalEntity::class,
         SyncOutboxEntity::class,
         SyncStateEntity::class,
+        SoulRecordEntity::class,
+        ExternalLinkEntity::class,
+        VaultKeyringEntity::class,
+        VaultItemEntity::class,
+        VaultBlobEntity::class,
+        ConnectorSnapshotEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class AlmanacDatabase : RoomDatabase() {
@@ -28,6 +35,10 @@ abstract class AlmanacDatabase : RoomDatabase() {
     abstract fun reviewDao(): ReviewDao
     abstract fun proposalDao(): ProposalDao
     abstract fun syncDao(): SyncDao
+    abstract fun soulRecordDao(): SoulRecordDao
+    abstract fun externalLinkDao(): ExternalLinkDao
+    abstract fun vaultDao(): VaultDao
+    abstract fun connectorSnapshotDao(): ConnectorSnapshotDao
 
     @Volatile
     internal var supportsFts5: Boolean? = null
@@ -52,6 +63,146 @@ abstract class AlmanacDatabase : RoomDatabase() {
     companion object {
         private const val DB_NAME = "almanac.db"
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `soul_records` (
+                        `id` TEXT NOT NULL,
+                        `domain` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `bodyMarkdown` TEXT NOT NULL,
+                        `attributesJson` TEXT NOT NULL,
+                        `tagsJson` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `confidence` TEXT NOT NULL,
+                        `pinned` INTEGER NOT NULL,
+                        `aiVisibility` TEXT NOT NULL,
+                        `effectiveFrom` TEXT,
+                        `effectiveTo` TEXT,
+                        `conflictOfId` TEXT,
+                        `contentRev` INTEGER NOT NULL,
+                        `metaRev` INTEGER NOT NULL,
+                        `serverRevision` INTEGER NOT NULL,
+                        `baseRevision` INTEGER NOT NULL,
+                        `dirtyChannels` TEXT NOT NULL,
+                        `syncState` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_soul_records_domain_scope` ON `soul_records` (`domain`, `scope`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_soul_records_pinned` ON `soul_records` (`pinned`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `external_links` (
+                        `id` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `sourceId` TEXT NOT NULL,
+                        `app` TEXT NOT NULL,
+                        `entityType` TEXT NOT NULL,
+                        `externalId` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `urlPath` TEXT NOT NULL,
+                        `metadataJson` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `revision` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER,
+                        `syncState` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_external_links_sourceType_sourceId` ON `external_links` (`sourceType`, `sourceId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_external_links_app_entityType` ON `external_links` (`app`, `entityType`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vault_keyring` (
+                        `id` INTEGER NOT NULL,
+                        `version` INTEGER NOT NULL,
+                        `kdf` TEXT NOT NULL,
+                        `kdfIterations` INTEGER NOT NULL,
+                        `saltB64` TEXT NOT NULL,
+                        `wrappedVmkB64` TEXT NOT NULL,
+                        `vmkNonceB64` TEXT NOT NULL,
+                        `keyCheckB64` TEXT NOT NULL,
+                        `keyCheckNonceB64` TEXT NOT NULL,
+                        `recoverySaltB64` TEXT NOT NULL,
+                        `recoveryWrappedVmkB64` TEXT NOT NULL,
+                        `recoveryNonceB64` TEXT NOT NULL,
+                        `revision` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `syncState` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vault_items` (
+                        `id` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `starred` INTEGER NOT NULL,
+                        `expiresOn` TEXT,
+                        `encryptedEnvelopeJson` TEXT NOT NULL,
+                        `attachmentFingerprintsJson` TEXT NOT NULL,
+                        `conflictOfId` TEXT,
+                        `revision` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `deletedAt` INTEGER,
+                        `syncState` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_vault_items_category` ON `vault_items` (`category`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vault_blobs` (
+                        `sha256` TEXT NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `byteSize` INTEGER NOT NULL,
+                        `syncedToServer` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`sha256`)
+                    )
+                    """.trimIndent(),
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `connector_snapshots` (
+                        `app` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `summaryJson` TEXT NOT NULL,
+                        `errorMessage` TEXT,
+                        `fetchedAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`app`)
+                    )
+                    """.trimIndent(),
+                )
+
+                installSoulFts(db)
+            }
+        }
+
         fun build(context: Context): AlmanacDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -59,6 +210,7 @@ abstract class AlmanacDatabase : RoomDatabase() {
                 DB_NAME,
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                .addMigrations(MIGRATION_1_2)
                 .addCallback(AlmanacDbCallback)
                 .build()
 
@@ -77,9 +229,65 @@ abstract class AlmanacDatabase : RoomDatabase() {
                         setTransactionExecutor(executor)
                     }
                 }
+                .addMigrations(MIGRATION_1_2)
                 .addCallback(AlmanacDbCallback)
                 .build()
     }
+}
+
+internal fun installSoulFts(db: SupportSQLiteDatabase) {
+    try {
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS soul_records_fts USING fts5(
+                record_id UNINDEXED,
+                title,
+                summary,
+                body_md,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """.trimIndent(),
+        )
+    } catch (_: SQLiteException) {
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS soul_records_fts USING fts4(
+                record_id,
+                title,
+                summary,
+                body_md,
+                notindexed=record_id,
+                tokenize=unicode61
+            )
+            """.trimIndent(),
+        )
+    }
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS soul_records_ai AFTER INSERT ON soul_records
+        WHEN new.deletedAt IS NULL BEGIN
+            INSERT INTO soul_records_fts(record_id, title, summary, body_md)
+            VALUES (new.id, new.title, new.summary, new.bodyMarkdown);
+        END
+        """.trimIndent(),
+    )
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS soul_records_au AFTER UPDATE ON soul_records BEGIN
+            DELETE FROM soul_records_fts WHERE record_id = old.id;
+            INSERT INTO soul_records_fts(record_id, title, summary, body_md)
+            SELECT new.id, new.title, new.summary, new.bodyMarkdown
+            WHERE new.deletedAt IS NULL;
+        END
+        """.trimIndent(),
+    )
+    db.execSQL(
+        """
+        CREATE TRIGGER IF NOT EXISTS soul_records_ad AFTER DELETE ON soul_records BEGIN
+            DELETE FROM soul_records_fts WHERE record_id = old.id;
+        END
+        """.trimIndent(),
+    )
 }
 
 private object AlmanacDbCallback : RoomDatabase.Callback() {
@@ -143,5 +351,6 @@ private object AlmanacDbCallback : RoomDatabase.Callback() {
             END
             """.trimIndent(),
         )
+        installSoulFts(db)
     }
 }
