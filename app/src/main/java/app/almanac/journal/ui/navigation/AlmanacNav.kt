@@ -157,6 +157,7 @@ fun AlmanacNav(
                                 navigateTopLevel(Routes.REVIEWS)
                             },
                             onOpenSoul = { navigateTopLevel(Routes.SOUL) },
+                            onOpenSettings = { navigateTopLevel(Routes.SETTINGS) },
                         )
                     }
 
@@ -240,6 +241,7 @@ fun AlmanacNav(
                             oledPaper = oledPaper,
                             lockEnabled = lockEnabled,
                             onNavigateBack = { navController.popBackStack() },
+                            onOpenEntry = { refId -> navController.navigate("editor?entryId=$refId") },
                         )
                     }
                 }

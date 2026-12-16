@@ -50,7 +50,7 @@ class AppContainer(context: Context) {
     }
 
     fun createHomeViewModel(): HomeViewModel =
-        HomeViewModel(repository, database, onSyncRequested = ::scheduleSyncSoon)
+        HomeViewModel(repository, database, syncEngine = syncEngine, onSyncRequested = ::scheduleSyncSoon)
 
     fun createSearchViewModel(): SearchViewModel =
         SearchViewModel(repository)

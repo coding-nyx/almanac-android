@@ -9,6 +9,10 @@ import app.almanac.journal.ink.InkDocument
 import app.almanac.journal.ink.InkFingerprint
 import app.almanac.journal.ink.InkStroke
 import app.almanac.journal.ink.TranscriptionController
+import app.almanac.journal.sync.SyncJson
+import app.almanac.journal.sync.SyncMerger
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -21,11 +25,18 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.UUID
 
-enum class ConflictResolution {
-    KEEP_BOTH,
-    KEEP_THIS_COPY,
-    DISCARD_COPY,
+sealed interface ConflictResolution {
+    data object KEEP_BOTH : ConflictResolution
+    data object KEEP_THIS_COPY : ConflictResolution
+    data object DISCARD_COPY : ConflictResolution
+    data class MERGE_BOTH(val mergedTitle: String, val mergedBody: String) : ConflictResolution
 }
+
+data class ReferencedEntrySummary(
+    val id: String,
+    val date: String,
+    val title: String,
+)
 
 data class EditorUiState(
     val entryId: String,
@@ -38,6 +49,9 @@ data class EditorUiState(
     val energy: Int? = null,
     val starred: Boolean = false,
     val aiVisible: Boolean = true,
+    val authorType: String = EntryEntity.AUTHOR_HUMAN,
+    val authorName: String? = null,
+    val referencedEntries: List<ReferencedEntrySummary> = emptyList(),
     val transcriptText: String? = null,
     val transcriptFingerprint: String? = null,
     val transcriptLang: String = "en-US",
@@ -45,9 +59,11 @@ data class EditorUiState(
     val transcriptEdited: Boolean = false,
     val transcriptUpdatedAt: Long? = null,
     val currentInkFingerprint: String? = null,
+    val inkModifiedSinceTranscript: Boolean = false,
     val conflictOfId: String? = null,
     val syncState: String = EntryEntity.SYNC_PENDING_UPSERT,
     val conflictingEntry: EntryEntity? = null,
+    val conflictingTags: List<String> = emptyList(),
     val isLoading: Boolean = false,
     val isSaving: Boolean = false,
     val lastSavedAt: Long? = null,
@@ -55,10 +71,13 @@ data class EditorUiState(
     val showConsentDialog: Boolean = false,
     val showReplaceTranscriptConfirm: Boolean = false,
 ) {
+    val isAiEntry: Boolean
+        get() = authorType == EntryEntity.AUTHOR_AI
+
     val isTranscriptStale: Boolean
-        get() = currentInkFingerprint != null &&
+        get() = strokes.isNotEmpty() &&
             transcriptText != null &&
-            transcriptFingerprint != currentInkFingerprint
+            (inkModifiedSinceTranscript || (currentInkFingerprint != null && transcriptFingerprint != currentInkFingerprint))
 }
 
 class EditorViewModel(
@@ -67,6 +86,7 @@ class EditorViewModel(
     initialDate: String = LocalDate.now().toString(),
     private val transcriptionController: TranscriptionController? = null,
     private val onSaved: () -> Unit = {},
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
 
     private val resolvedId = entryId ?: UUID.randomUUID().toString()
@@ -74,7 +94,9 @@ class EditorViewModel(
     private var existedInDb: Boolean = false
     private val dirtyChannels = linkedSetOf<DirtyChannel>()
     private var inkChangedSinceSave = false
+    private var clearConflictOnNextSave = false
     private var debounceJob: Job? = null
+    private var fingerprintJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         EditorUiState(
@@ -93,7 +115,18 @@ class EditorViewModel(
                     val e = loaded.entry
                     loadedEntity = e
                     existedInDb = true
-                    val conflictTarget = e.conflictOfId?.let { repo.getEntry(it)?.entry }
+                    val conflictTargetWithInk = e.conflictOfId?.let { repo.getEntry(it) }
+                    val refIds = runCatching { SyncJson.decodeFromString<List<String>>(e.referencedEntryIdsJson) }
+                        .getOrDefault(emptyList())
+                    val refSummaries = refIds.mapNotNull { refId ->
+                        repo.getEntry(refId)?.entry?.let { ref ->
+                            ReferencedEntrySummary(
+                                id = ref.id,
+                                date = ref.date,
+                                title = ref.title.ifBlank { ref.date },
+                            )
+                        }
+                    }
                     _uiState.update {
                         it.copy(
                             entryId = e.id,
@@ -106,6 +139,9 @@ class EditorViewModel(
                             energy = e.energy,
                             starred = e.starred,
                             aiVisible = e.aiVisible,
+                            authorType = e.authorType,
+                            authorName = e.authorName,
+                            referencedEntries = refSummaries,
                             transcriptText = e.transcriptText,
                             transcriptFingerprint = e.transcriptFingerprint,
                             transcriptLang = e.transcriptLang,
@@ -113,9 +149,11 @@ class EditorViewModel(
                             transcriptEdited = e.transcriptEdited,
                             transcriptUpdatedAt = e.transcriptUpdatedAt,
                             currentInkFingerprint = e.inkFingerprint,
+                            inkModifiedSinceTranscript = false,
                             conflictOfId = e.conflictOfId,
                             syncState = e.syncState,
-                            conflictingEntry = conflictTarget,
+                            conflictingEntry = conflictTargetWithInk?.entry,
+                            conflictingTags = conflictTargetWithInk?.tags ?: emptyList(),
                             isLoading = false,
                             lastSavedAt = e.updatedAt,
                         )
@@ -128,8 +166,9 @@ class EditorViewModel(
     }
 
     fun updateTitle(title: String) {
-        if (title == _uiState.value.title) return
-        _uiState.update { it.copy(title = title) }
+        val clamped = SyncMerger.sanitizeTitle(title)
+        if (clamped == _uiState.value.title) return
+        _uiState.update { it.copy(title = clamped) }
         markDirty(DirtyChannel.TEXT)
     }
 
@@ -146,15 +185,35 @@ class EditorViewModel(
     }
 
     fun updateStrokes(strokes: List<InkStroke>) {
-        val fp = if (strokes.isEmpty()) null else InkFingerprint.compute(strokes)
+        fingerprintJob?.cancel()
+        val isEmpty = strokes.isEmpty()
         _uiState.update {
             it.copy(
                 strokes = strokes,
-                currentInkFingerprint = fp,
+                currentInkFingerprint = if (isEmpty) null else it.currentInkFingerprint,
+                inkModifiedSinceTranscript = !isEmpty && it.transcriptText != null,
             )
         }
         inkChangedSinceSave = true
-        markDirty(DirtyChannel.INK)
+        markDirty(DirtyChannel.INK, debounceMs = INK_DEBOUNCE_MS)
+        if (!isEmpty) {
+            val snapshot = strokes
+            fingerprintJob = viewModelScope.launch {
+                val fp = withContext(computeDispatcher) {
+                    InkFingerprint.compute(snapshot)
+                }
+                _uiState.update { cur ->
+                    if (cur.strokes === snapshot) {
+                        cur.copy(
+                            currentInkFingerprint = fp,
+                            inkModifiedSinceTranscript = cur.transcriptText != null && cur.transcriptFingerprint != fp,
+                        )
+                    } else {
+                        cur
+                    }
+                }
+            }
+        }
     }
 
     fun updateDate(date: String) {
@@ -186,14 +245,13 @@ class EditorViewModel(
     }
 
     fun updateTags(tags: List<String>) {
-        val normalized = tags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().sorted()
+        val normalized = SyncMerger.sanitizeTags(tags)
         _uiState.update { it.copy(tags = normalized) }
         markDirty(DirtyChannel.META)
     }
 
     fun addTag(rawTag: String) {
-        val slug = rawTag.trim().lowercase().removePrefix("#")
-        if (slug.isEmpty()) return
+        val slug = SyncMerger.sanitizeTag(rawTag) ?: return
         updateTags(_uiState.value.tags + slug)
     }
 
@@ -240,6 +298,8 @@ class EditorViewModel(
                     transcriptLang = result.language,
                     transcriptEdited = false,
                     transcriptUpdatedAt = result.updatedAt,
+                    currentInkFingerprint = result.inkFingerprint,
+                    inkModifiedSinceTranscript = false,
                 )
             }
             dirtyChannels += DirtyChannel.TRANSCRIPT
@@ -272,9 +332,71 @@ class EditorViewModel(
                         title = it.title.removeSuffix(" (Conflict copy)"),
                     )
                 }
+                clearConflictOnNextSave = true
                 dirtyChannels += DirtyChannel.TEXT
                 dirtyChannels += DirtyChannel.META
                 flushNow()
+            }
+            is ConflictResolution.MERGE_BOTH -> {
+                val targetId = _uiState.value.conflictOfId
+                if (targetId == null) {
+                    _uiState.update {
+                        it.copy(
+                            title = SyncMerger.sanitizeTitle(resolution.mergedTitle),
+                            bodyMd = resolution.mergedBody,
+                        )
+                    }
+                    resolveConflict(ConflictResolution.KEEP_BOTH)
+                    return
+                }
+                viewModelScope.launch {
+                    withContext(NonCancellable) {
+                        val canonicalWithInk = repo.getEntry(targetId)
+                        val canonical = canonicalWithInk?.entry
+                        val now = System.currentTimeMillis()
+                        val s = _uiState.value
+                        if (canonical != null) {
+                            val combinedTags = SyncMerger.sanitizeTags(canonicalWithInk.tags + s.tags)
+                            val updatedCanonical = canonical.copy(
+                                title = SyncMerger.sanitizeTitle(resolution.mergedTitle),
+                                bodyMd = resolution.mergedBody,
+                                mood = canonical.mood ?: s.mood,
+                                energy = canonical.energy ?: s.energy,
+                                starred = canonical.starred || s.starred,
+                                updatedAt = now,
+                            )
+                            val inkDoc = if (canonical.inkFingerprint == null && s.strokes.isNotEmpty()) {
+                                InkDocument(strokes = s.strokes)
+                            } else {
+                                null
+                            }
+                            val dirty = buildSet {
+                                add(DirtyChannel.TEXT)
+                                add(DirtyChannel.META)
+                                if (inkDoc != null) add(DirtyChannel.INK)
+                            }
+                            repo.upsertEntry(
+                                entry = updatedCanonical,
+                                tags = combinedTags,
+                                inkDoc = inkDoc,
+                                changedChannels = dirty,
+                                clearConflict = true,
+                            )
+                            repo.softDeleteEntry(s.entryId, now)
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    title = SyncMerger.sanitizeTitle(resolution.mergedTitle),
+                                    bodyMd = resolution.mergedBody,
+                                )
+                            }
+                            resolveConflict(ConflictResolution.KEEP_BOTH)
+                            return@withContext
+                        }
+                        _uiState.update { it.copy(conflictOfId = null, syncState = EntryEntity.SYNC_PENDING_UPSERT, isDeleted = true) }
+                        onSaved()
+                    }
+                }
             }
             ConflictResolution.KEEP_THIS_COPY -> {
                 val targetId = _uiState.value.conflictOfId
@@ -290,7 +412,7 @@ class EditorViewModel(
                         if (canonical != null) {
                             val updatedCanonical = canonical.copy(
                                 date = s.date,
-                                title = s.title.removeSuffix(" (Conflict copy)"),
+                                title = SyncMerger.sanitizeTitle(s.title.removeSuffix(" (Conflict copy)")),
                                 bodyMd = s.bodyMd,
                                 inkFingerprint = s.currentInkFingerprint,
                                 inkStrokeCount = s.strokes.size,
@@ -312,6 +434,7 @@ class EditorViewModel(
                                 s.tags,
                                 inkDoc,
                                 setOf(DirtyChannel.TEXT, DirtyChannel.INK, DirtyChannel.TRANSCRIPT, DirtyChannel.META),
+                                clearConflict = true,
                             )
                             repo.softDeleteEntry(s.entryId, now)
                         } else {
@@ -351,11 +474,11 @@ class EditorViewModel(
         }
     }
 
-    private fun markDirty(channel: DirtyChannel) {
+    private fun markDirty(channel: DirtyChannel, debounceMs: Long = TEXT_DEBOUNCE_MS) {
         dirtyChannels += channel
         debounceJob?.cancel()
         debounceJob = viewModelScope.launch {
-            delay(450L)
+            delay(debounceMs)
             persistCurrentState()
         }
     }
@@ -414,21 +537,37 @@ class EditorViewModel(
         dirtyChannels.clear()
         val didInkChange = inkChangedSinceSave
         inkChangedSinceSave = false
+        val shouldClearConflict = clearConflictOnNextSave
+        clearConflictOnNextSave = false
 
-        repo.upsertEntry(
+        val saved = repo.upsertEntry(
             entry = toSave,
             tags = state.tags,
             inkDoc = if (didInkChange) inkDoc else null,
             changedChannels = channels,
+            clearConflict = shouldClearConflict,
         )
-        loadedEntity = toSave
+        loadedEntity = saved
         existedInDb = true
-        _uiState.update { it.copy(isSaving = false, lastSavedAt = now) }
+        _uiState.update {
+            it.copy(
+                isSaving = false,
+                lastSavedAt = now,
+                currentInkFingerprint = saved.inkFingerprint,
+                inkModifiedSinceTranscript = saved.inkFingerprint != null && saved.transcriptText != null && saved.transcriptFingerprint != saved.inkFingerprint,
+            )
+        }
         onSaved()
     }
 
     override fun onCleared() {
         debounceJob?.cancel()
+        fingerprintJob?.cancel()
         super.onCleared()
+    }
+
+    companion object {
+        private const val TEXT_DEBOUNCE_MS = 450L
+        private const val INK_DEBOUNCE_MS = 800L
     }
 }

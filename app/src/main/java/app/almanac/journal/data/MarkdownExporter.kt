@@ -12,6 +12,9 @@ object MarkdownExporter {
             val headingTitle = e.title.ifBlank { "Untitled" }
             sb.appendLine("## ${e.date} — $headingTitle")
             val metaParts = mutableListOf<String>()
+            if (e.isAiEntry) {
+                metaParts += "Author: AI${e.authorName?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""}"
+            }
             if (e.mood != null) metaParts += "Mood: ${e.mood}"
             if (e.energy != null) metaParts += "Energy: ${e.energy}/5"
             if (e.starred) metaParts += "Starred"

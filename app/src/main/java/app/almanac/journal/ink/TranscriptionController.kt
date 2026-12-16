@@ -3,6 +3,7 @@ package app.almanac.journal.ink
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 interface TranscriptionConsentStore {
@@ -48,6 +50,7 @@ data class TranscriptionUiState(
     val isRunning: Boolean = false,
     val isDownloadingModel: Boolean = false,
     val activeEntryId: String? = null,
+    val progressText: String? = null,
     val error: String? = null,
 )
 
@@ -55,6 +58,7 @@ class TranscriptionController(
     private val consentStore: TranscriptionConsentStore,
     private val factory: () -> InkTranscriber,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    private val workerDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
@@ -92,23 +96,40 @@ class TranscriptionController(
 
         cancelInFlight()
         val myGen = generation.incrementAndGet()
-        val targetFingerprint = InkFingerprint.compute(strokes)
+        val snapshotStrokes = strokes.toList()
 
         activeJob = scope.launch {
             _state.value = _state.value.copy(
                 isRunning = true,
                 isDownloadingModel = false,
                 activeEntryId = entryId,
+                progressText = "Preparing ink…",
                 error = null,
             )
             try {
+                val targetFingerprint = withContext(workerDispatcher) {
+                    InkFingerprint.compute(snapshotStrokes)
+                }
+                if (generation.get() != myGen) return@launch
+
                 val client = transcriber ?: factory().also { transcriber = it }
                 if (!client.isModelDownloaded(lang)) {
-                    _state.value = _state.value.copy(isDownloadingModel = true)
+                    _state.value = _state.value.copy(
+                        isDownloadingModel = true,
+                        progressText = "Downloading model…",
+                    )
                     client.downloadModel(lang)
                     _state.value = _state.value.copy(isDownloadingModel = false)
                 }
-                val text = client.recognize(strokes, lang)
+                val text = withContext(workerDispatcher) {
+                    client.recognize(snapshotStrokes, lang) { done, total ->
+                        if (generation.get() == myGen) {
+                            _state.value = _state.value.copy(
+                                progressText = if (total > 1) "Line $done/$total…" else "Recognizing…",
+                            )
+                        }
+                    }
+                }
                 if (generation.get() != myGen) return@launch
                 val transcript = InkTranscript(
                     text = text,
@@ -124,6 +145,7 @@ class TranscriptionController(
                         isRunning = false,
                         isDownloadingModel = false,
                         activeEntryId = null,
+                        progressText = null,
                         error = null,
                     )
                 }
@@ -135,6 +157,7 @@ class TranscriptionController(
                         isRunning = false,
                         isDownloadingModel = false,
                         activeEntryId = null,
+                        progressText = null,
                         error = t.message ?: "Transcription failed",
                     )
                 }
@@ -150,6 +173,7 @@ class TranscriptionController(
             isRunning = false,
             isDownloadingModel = false,
             activeEntryId = null,
+            progressText = null,
         )
     }
 

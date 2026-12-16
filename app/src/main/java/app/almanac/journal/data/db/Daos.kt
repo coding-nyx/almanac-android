@@ -29,6 +29,10 @@ interface EntryDao {
     @Query("SELECT * FROM entries WHERE deletedAt IS NULL ORDER BY date DESC, updatedAt DESC")
     suspend fun getAllActive(): List<EntryWithTags>
 
+    @Transaction
+    @Query("SELECT * FROM entries WHERE deletedAt IS NULL AND (syncState = 'CONFLICT' OR conflictOfId IS NOT NULL) ORDER BY updatedAt DESC")
+    fun observeConflictEntries(): Flow<List<EntryWithTags>>
+
     @Query("SELECT * FROM entries WHERE id = :id")
     suspend fun getRaw(id: String): EntryEntity?
 
@@ -123,6 +127,9 @@ interface ProposalDao {
 
 @Dao
 interface SyncDao {
+    @Query("SELECT * FROM sync_outbox ORDER BY createdAt ASC")
+    fun observeOutbox(): Flow<List<SyncOutboxEntity>>
+
     @Query("SELECT * FROM sync_outbox ORDER BY createdAt ASC")
     suspend fun pendingOutbox(): List<SyncOutboxEntity>
 

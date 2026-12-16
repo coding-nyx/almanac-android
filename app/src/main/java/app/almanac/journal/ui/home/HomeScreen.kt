@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ExpandLess
@@ -37,13 +38,17 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -74,11 +79,14 @@ import java.util.Locale
 
 private enum class HomeFilter(val label: String) {
     ALL("All"),
+    HUMAN("Human"),
+    AI("AI"),
     STARRED("Starred"),
     INK("Ink"),
     PRIVATE("Private"),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
@@ -87,17 +95,21 @@ fun HomeScreen(
     onOpenInbox: () -> Unit,
     onOpenLoops: () -> Unit,
     onOpenSoul: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val extras = LocalAlmanacExtras.current
     var showCalendar by remember { mutableStateOf(true) }
     var showOnThisDay by remember { mutableStateOf(true) }
+    var showSyncSheet by remember { mutableStateOf(false) }
     var activeFilter by remember { mutableStateOf(HomeFilter.ALL) }
 
     val filteredEntries = remember(state.selectedDayEntries, activeFilter) {
         when (activeFilter) {
             HomeFilter.ALL -> state.selectedDayEntries
+            HomeFilter.HUMAN -> state.selectedDayEntries.filter { !it.entry.isAiEntry }
+            HomeFilter.AI -> state.selectedDayEntries.filter { it.entry.isAiEntry }
             HomeFilter.STARRED -> state.selectedDayEntries.filter { it.entry.starred }
             HomeFilter.INK -> state.selectedDayEntries.filter { it.entry.inkFingerprint != null }
             HomeFilter.PRIVATE -> state.selectedDayEntries.filter { !it.entry.aiVisible }
@@ -137,8 +149,11 @@ fun HomeScreen(
                 ) {
                     SyncPill(
                         outboxCount = state.outboxCount,
+                        conflictCount = state.conflictEntries.size,
                         lastError = state.syncState?.lastError,
                         lastSyncedAt = state.syncState?.lastSyncedAt,
+                        isSyncing = state.isSyncingNow,
+                        onClick = { showSyncSheet = true },
                     )
                     Box(
                         modifier = Modifier
@@ -528,16 +543,134 @@ fun HomeScreen(
             }
         }
     }
+
+    if (showSyncSheet) {
+        ModalBottomSheet(onDismissRequest = { showSyncSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Sync & Merge Status",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Pending outbox: ${state.outboxCount} · Active conflicts: ${state.conflictEntries.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                state.syncFeedback?.let { feedback ->
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                state.syncState?.lastError?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                if (state.conflictEntries.isNotEmpty()) {
+                    Text(
+                        text = "Conflicts to review",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    state.conflictEntries.take(6).forEach { conflict ->
+                        Surface(
+                            color = extras.accentLockContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, extras.accentLockBorder, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    showSyncSheet = false
+                                    onOpenEntry(conflict.entry.id)
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = conflict.entry.title.ifBlank { "Untitled" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${conflict.entry.date} · Tap to merge",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = extras.accentLock,
+                                    )
+                                }
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = extras.accentLock,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = viewModel::syncNow,
+                        enabled = !state.isSyncingNow,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (state.isSyncingNow) "Syncing…" else "Sync Now")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showSyncSheet = false
+                            onOpenSettings()
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Sync Settings")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
 }
 
 @Composable
 private fun SyncPill(
     outboxCount: Int,
+    conflictCount: Int,
     lastError: String?,
     lastSyncedAt: Long?,
+    isSyncing: Boolean,
+    onClick: () -> Unit,
 ) {
     val extras = LocalAlmanacExtras.current
     val (label, color) = when {
+        isSyncing -> "Syncing…" to MaterialTheme.colorScheme.primary
+        conflictCount > 0 -> "$conflictCount conflict" to extras.accentLock
         lastError != null -> "Sync error" to MaterialTheme.colorScheme.error
         outboxCount > 0 -> "$outboxCount queued" to extras.accentLock
         lastSyncedAt != null -> "Synced" to extras.positive
@@ -546,7 +679,11 @@ private fun SyncPill(
     Surface(
         color = extras.bgSubtle,
         shape = RoundedCornerShape(999.dp),
-        modifier = Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(999.dp)),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(999.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Sync status: $label" },
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -678,18 +815,47 @@ private fun EntryCard(
 ) {
     val e = item.entry
     val extras = LocalAlmanacExtras.current
+    val cardBorder = if (e.isAiEntry) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(
+            containerColor = if (e.isAiEntry) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+        ),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+            .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
             .clickable(onClick = onClick),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (e.isAiEntry) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        Icons.Default.AutoAwesome,
+                        contentDescription = "AI Commentary",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = e.authorName?.takeIf { it.isNotBlank() }?.let { "AI · $it" } ?: "AI Commentary",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

@@ -25,8 +25,10 @@ import app.almanac.journal.ink.InkValidator
 import app.almanac.journal.security.SecureConfigStore
 import app.almanac.journal.vault.VaultEncryptedEnvelope
 import app.almanac.journal.vault.VaultJson
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -35,7 +37,15 @@ import java.io.File
 import java.util.UUID
 
 sealed interface SyncOutcome {
-    data class Synced(val pushed: Int, val pulled: Int, val conflicts: Int) : SyncOutcome
+    data class Synced(
+        val pushed: Int,
+        val pulled: Int,
+        val conflicts: Int,
+        val merged: Int = 0,
+        val rejected: Int = 0,
+        val warningMessage: String? = null,
+    ) : SyncOutcome
+
     data object Unconfigured : SyncOutcome
     data object AuthFailed : SyncOutcome
     data class TransientError(val message: String) : SyncOutcome
@@ -56,27 +66,22 @@ class SyncEngine(
         var pushed = 0
         var pulled = 0
         var conflicts = 0
+        var merged = 0
+        var rejectedCount = 0
+        var lastRejectionMessage: String? = null
 
         try {
             // 1. Upload all unsynced ink blobs and encrypted vault blobs before pushing mutations.
-            val unsyncedBlobs = db.inkBlobDao().unsynced()
-            for (blob in unsyncedBlobs) {
-                val res = api.putInk(blob.fingerprint, blob.payloadJson.toByteArray(Charsets.UTF_8))
-                res.getOrElse { return mapFailure(it) }
-                db.inkBlobDao().setSynced(blob.fingerprint, true)
-            }
-            val unsyncedVaultBlobs = db.vaultDao().unsyncedBlobs()
-            for (vBlob in unsyncedVaultBlobs) {
-                val file = File(vBlob.localPath)
-                if (!file.exists()) continue
-                val res = api.putVaultBlob(vBlob.sha256, file.readBytes())
-                res.getOrElse { return mapFailure(it) }
-                db.vaultDao().setBlobSynced(vBlob.sha256, true)
-            }
+            uploadUnsyncedBlobs()?.let { return it }
 
-            // 2. Push outbox mutations in batches of 50.
+            // 2. Push outbox mutations in dependency-ordered batches of 50 with per-item isolation.
+            val skippedPermanent = mutableSetOf<String>()
+            val blobRetried = mutableSetOf<String>()
             while (true) {
-                val batch = db.syncDao().pendingOutbox().take(50)
+                val allPending = db.syncDao().pendingOutbox()
+                    .filterNot { it.mutationId in skippedPermanent }
+                    .sortedWith(compareBy<SyncOutboxEntity>({ entityDependencyRank(it.entityType) }, { it.createdAt }))
+                val batch = allPending.take(50)
                 if (batch.isEmpty()) break
 
                 val mutations = batch.mapNotNull { buildPushMutation(it) }
@@ -93,17 +98,23 @@ class SyncEngine(
                 ).getOrElse { return mapFailure(it) }
 
                 val missingBlobFingerprints = mutableListOf<String>()
-                var fatalRejectedError: String? = null
+                var retryBlobsNeeded = false
 
                 db.withTransaction {
                     val byMutationId = batch.associateBy { it.mutationId }
                     for (item in pushResp.results) {
                         val outbox = byMutationId[item.mutationId]
                         when (item.status) {
-                            "applied", "merged" -> {
+                            "applied" -> {
                                 applyPushRecord(item)
                                 db.syncDao().deleteOutboxByMutationId(item.mutationId)
                                 pushed++
+                            }
+                            "merged" -> {
+                                applyPushRecord(item)
+                                db.syncDao().deleteOutboxByMutationId(item.mutationId)
+                                pushed++
+                                merged++
                             }
                             "conflict_copy" -> {
                                 applyPushRecord(item)
@@ -116,9 +127,14 @@ class SyncEngine(
                                 val code = item.error?.code
                                 val msg = item.error?.message ?: "Rejected ($code)"
                                 db.syncDao().markOutboxAttempt(item.mutationId, msg)
+                                var canRetryInCycle = false
                                 if (code == "missing_ink_blob" && outbox?.entityType == "entry") {
                                     db.entryDao().getRaw(outbox.entityId)?.inkFingerprint?.let { fp ->
                                         missingBlobFingerprints += fp
+                                        if (blobRetried.add(item.mutationId)) {
+                                            canRetryInCycle = true
+                                            retryBlobsNeeded = true
+                                        }
                                     }
                                 }
                                 if (code == "missing_vault_blob" && outbox?.entityType == "vault_item") {
@@ -129,9 +145,17 @@ class SyncEngine(
                                         for (fp in fps) {
                                             db.vaultDao().setBlobSynced(fp, false)
                                         }
+                                        if (fps.isNotEmpty() && blobRetried.add(item.mutationId)) {
+                                            canRetryInCycle = true
+                                            retryBlobsNeeded = true
+                                        }
                                     }
                                 }
-                                fatalRejectedError = msg
+                                if (!canRetryInCycle) {
+                                    skippedPermanent += item.mutationId
+                                    rejectedCount++
+                                    lastRejectionMessage = msg
+                                }
                             }
                         }
                     }
@@ -140,12 +164,12 @@ class SyncEngine(
                 for (fp in missingBlobFingerprints) {
                     db.inkBlobDao().setSynced(fp, false)
                 }
-                if (fatalRejectedError != null) {
-                    return recordErrorAndReturn(SyncOutcome.TransientError(fatalRejectedError!!))
+                if (retryBlobsNeeded) {
+                    uploadUnsyncedBlobs()?.let { return it }
                 }
             }
 
-            // 3. Delta pull loop.
+            // 3. Delta pull loop (always runs even if individual push items were rejected).
             var cursor = db.syncDao().getSyncState()?.lastPullSeq ?: 0L
             while (true) {
                 val page = api.pull(cursor = cursor, limit = 200).getOrElse { return mapFailure(it) }
@@ -156,25 +180,34 @@ class SyncEngine(
                     val fp = entry.inkFingerprint ?: continue
                     if (db.inkBlobDao().get(fp) != null || fetchedBlobs.any { it.fingerprint == fp }) continue
                     val rawBytes = api.getInk(fp).getOrElse { return mapFailure(it) }
-                    val jsonText = rawBytes.toString(Charsets.UTF_8)
-                    val doc = runCatching { InkJson.decodeFromString<InkDocument>(jsonText) }
-                        .getOrElse { return recordErrorAndReturn(SyncOutcome.TransientError("Invalid ink JSON for $fp")) }
-                    runCatching { InkValidator.validate(doc, jsonByteSize = rawBytes.size) }
-                        .getOrElse { return recordErrorAndReturn(SyncOutcome.TransientError("Invalid ink bounds for $fp: ${it.message}")) }
-                    val computed = InkFingerprint.compute(doc.strokes)
-                    if (computed != fp) {
-                        return recordErrorAndReturn(
-                            SyncOutcome.TransientError("Ink fingerprint mismatch for $fp (got $computed)"),
+                    val verified = withContext(Dispatchers.Default) {
+                        val jsonText = rawBytes.toString(Charsets.UTF_8)
+                        val doc = runCatching { InkJson.decodeFromString<InkDocument>(jsonText) }
+                            .getOrElse { return@withContext Result.failure<InkBlobEntity>(IllegalArgumentException("Invalid ink JSON for $fp")) }
+                        runCatching { InkValidator.validate(doc, jsonByteSize = rawBytes.size) }
+                            .getOrElse { return@withContext Result.failure<InkBlobEntity>(IllegalArgumentException("Invalid ink bounds for $fp: ${it.message}")) }
+                        val computed = InkFingerprint.compute(doc.strokes)
+                        val legacy = if (computed != fp) InkFingerprint.computeFloat32Legacy(doc.strokes) else computed
+                        if (computed != fp && legacy != fp) {
+                            return@withContext Result.failure<InkBlobEntity>(
+                                IllegalArgumentException("Ink fingerprint mismatch for $fp (got $computed)"),
+                            )
+                        }
+                        Result.success(
+                            InkBlobEntity(
+                                fingerprint = fp,
+                                payloadJson = jsonText,
+                                byteSize = rawBytes.size,
+                                strokeCount = doc.strokes.size,
+                                syncedToServer = true,
+                                createdAt = System.currentTimeMillis(),
+                            ),
                         )
                     }
-                    fetchedBlobs += InkBlobEntity(
-                        fingerprint = fp,
-                        payloadJson = jsonText,
-                        byteSize = rawBytes.size,
-                        strokeCount = doc.strokes.size,
-                        syncedToServer = true,
-                        createdAt = System.currentTimeMillis(),
-                    )
+                    val blob = verified.getOrElse {
+                        return recordErrorAndReturn(SyncOutcome.TransientError(it.message ?: "Ink verification failed"))
+                    }
+                    fetchedBlobs += blob
                 }
 
                 db.withTransaction {
@@ -182,7 +215,11 @@ class SyncEngine(
                         db.inkBlobDao().upsert(blob)
                     }
                     for (dto in page.entries) {
-                        if (applyPulledEntry(dto)) conflicts++
+                        when (applyPulledEntry(dto)) {
+                            PullReconcileResult.CONFLICT -> conflicts++
+                            PullReconcileResult.MERGED -> merged++
+                            PullReconcileResult.APPLIED -> {}
+                        }
                         pulled++
                     }
                     for (dto in page.openLoops) {
@@ -223,7 +260,7 @@ class SyncEngine(
                             id = 1,
                             lastPullSeq = cursor,
                             lastSyncedAt = System.currentTimeMillis(),
-                            lastError = null,
+                            lastError = lastRejectionMessage,
                         ),
                     )
                 }
@@ -231,11 +268,91 @@ class SyncEngine(
                 if (!page.hasMore) break
             }
 
-            return SyncOutcome.Synced(pushed = pushed, pulled = pulled, conflicts = conflicts)
+            return SyncOutcome.Synced(
+                pushed = pushed,
+                pulled = pulled,
+                conflicts = conflicts,
+                merged = merged,
+                rejected = rejectedCount,
+                warningMessage = lastRejectionMessage,
+            )
         } catch (t: Throwable) {
             return mapFailure(t)
         }
     }
+
+    private suspend fun uploadUnsyncedBlobs(): SyncOutcome? {
+        val unsyncedBlobs = db.inkBlobDao().unsynced()
+        for (blob in unsyncedBlobs) {
+            val rawBytes = blob.payloadJson.toByteArray(Charsets.UTF_8)
+            val res = api.putInk(blob.fingerprint, rawBytes)
+            val err = res.exceptionOrNull()
+            if (err is ApiHttpException && err.statusCode == 400 && err.errorCode == "fingerprint_mismatch") {
+                // Self-heal legacy float32 fingerprints against older hubs by migrating to JSON-decimal canonical hash.
+                val healed = healMismatchedInkBlob(blob, rawBytes)
+                if (healed != null) {
+                    val retryRes = api.putInk(healed.fingerprint, rawBytes)
+                    retryRes.getOrElse { return mapFailure(it) }
+                    db.inkBlobDao().setSynced(healed.fingerprint, true)
+                    continue
+                }
+            }
+            res.getOrElse { return mapFailure(it) }
+            db.inkBlobDao().setSynced(blob.fingerprint, true)
+        }
+        val unsyncedVaultBlobs = db.vaultDao().unsyncedBlobs()
+        for (vBlob in unsyncedVaultBlobs) {
+            val file = File(vBlob.localPath)
+            if (!file.exists()) continue
+            val res = api.putVaultBlob(vBlob.sha256, file.readBytes())
+            res.getOrElse { return mapFailure(it) }
+            db.vaultDao().setBlobSynced(vBlob.sha256, true)
+        }
+        return null
+    }
+
+    private suspend fun healMismatchedInkBlob(oldBlob: InkBlobEntity, rawBytes: ByteArray): InkBlobEntity? {
+        val recomputed = withContext(Dispatchers.Default) {
+            runCatching {
+                val doc = InkJson.decodeFromString<InkDocument>(oldBlob.payloadJson)
+                InkValidator.validate(doc, jsonByteSize = rawBytes.size)
+                InkFingerprint.compute(doc.strokes)
+            }.getOrNull()
+        } ?: return null
+        if (recomputed == oldBlob.fingerprint) return null
+
+        val newBlob = oldBlob.copy(fingerprint = recomputed, syncedToServer = false)
+        db.withTransaction {
+            db.inkBlobDao().upsert(newBlob)
+            db.inkBlobDao().setSynced(oldBlob.fingerprint, true)
+            val activeEntries = db.entryDao().getAllActive()
+            for (ewt in activeEntries) {
+                val e = ewt.entry
+                if (e.inkFingerprint == oldBlob.fingerprint || e.transcriptFingerprint == oldBlob.fingerprint) {
+                    db.entryDao().upsert(
+                        e.copy(
+                            inkFingerprint = if (e.inkFingerprint == oldBlob.fingerprint) recomputed else e.inkFingerprint,
+                            transcriptFingerprint = if (e.transcriptFingerprint == oldBlob.fingerprint) recomputed else e.transcriptFingerprint,
+                        ),
+                    )
+                }
+            }
+        }
+        return newBlob
+    }
+
+    private fun entityDependencyRank(entityType: String): Int = when (entityType) {
+        "vault_keyring" -> 0
+        "entry" -> 1
+        "soul_record" -> 2
+        "review" -> 3
+        "open_loop" -> 4
+        "external_link" -> 5
+        "vault_item" -> 6
+        else -> 7
+    }
+
+    private enum class PullReconcileResult { APPLIED, MERGED, CONFLICT }
 
     private suspend fun buildPushMutation(outbox: SyncOutboxEntity): SyncPushMutationDto? {
         return when (outbox.entityType) {
@@ -245,16 +362,23 @@ class SyncEngine(
                 val channels = DirtyChannel.parseCsv(outbox.changedChannels)
                     .ifEmpty { setOf(DirtyChannel.TEXT, DirtyChannel.META) }
                     .map { it.wire }
+                val refs = runCatching { SyncJson.decodeFromString<List<String>>(e.referencedEntryIdsJson) }
+                    .getOrDefault(emptyList())
+                val clearConflict = outbox.payloadJson.contains("clearConflict") && e.conflictOfId == null
                 val payload = EntryPushPayloadDto(
                     id = e.id,
                     entryDate = e.date,
-                    title = e.title,
+                    title = SyncMerger.sanitizeTitle(e.title),
                     bodyMarkdown = e.bodyMd,
-                    tags = withTags.tags.sorted(),
+                    tags = SyncMerger.sanitizeTags(withTags.tags),
                     mood = e.mood,
                     energy = e.energy,
                     starred = e.starred,
                     aiVisible = e.aiVisible,
+                    authorType = if (e.authorType == EntryEntity.AUTHOR_AI) EntryEntity.AUTHOR_AI else EntryEntity.AUTHOR_HUMAN,
+                    authorName = e.authorName?.take(80),
+                    referencedEntryIds = refs,
+                    clearConflict = clearConflict,
                     inkFingerprint = e.inkFingerprint,
                     inkStrokeCount = e.inkStrokeCount,
                     transcript = if (e.transcriptText != null && e.transcriptFingerprint != null) {
@@ -499,15 +623,15 @@ class SyncEngine(
         }
     }
 
-    private suspend fun applyPulledEntry(dto: SyncEntryDto): Boolean {
+    private suspend fun applyPulledEntry(dto: SyncEntryDto): PullReconcileResult {
         val local = db.entryDao().getRaw(dto.id)
         if (local == null || local.syncState == EntryEntity.SYNC_SYNCED || local.dirtyChannels.isBlank()) {
             val state = if (dto.conflictOfId != null) EntryEntity.SYNC_CONFLICT else EntryEntity.SYNC_SYNCED
             upsertSyncedEntryDto(dto, syncState = state)
-            return dto.conflictOfId != null
+            return if (dto.conflictOfId != null) PullReconcileResult.CONFLICT else PullReconcileResult.APPLIED
         }
 
-        // Local row still has unpushed edits: inspect channel overlap.
+        // Local row still has unpushed edits: attempt deterministic Smart Auto-Merge before falling back to conflict copy.
         val localDirty = DirtyChannel.parseCsv(local.dirtyChannels)
         val remoteDirty = buildSet {
             if (dto.channelRevs.text > local.textRev) add(DirtyChannel.TEXT)
@@ -515,65 +639,130 @@ class SyncEngine(
             if (dto.channelRevs.transcript > local.transcriptRev) add(DirtyChannel.TRANSCRIPT)
             if (dto.channelRevs.meta > local.metaRev) add(DirtyChannel.META)
         }
-        val deleteOverlap = (local.deletedAt != null) xor (dto.deletedAt != null)
-        val overlap = (localDirty intersect remoteDirty).isNotEmpty() || deleteOverlap
 
-        if (!overlap) {
-            // Orthogonal merge: keep local dirty channels, adopt server's non-dirty channels & baseRevision.
-            val merged = local.copy(
-                title = if (DirtyChannel.TEXT in localDirty) local.title else dto.title,
-                bodyMd = if (DirtyChannel.TEXT in localDirty) local.bodyMd else dto.bodyMarkdown,
-                inkFingerprint = if (DirtyChannel.INK in localDirty) local.inkFingerprint else dto.inkFingerprint,
-                inkStrokeCount = if (DirtyChannel.INK in localDirty) local.inkStrokeCount else dto.inkStrokeCount,
-                transcriptText = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptText else dto.transcript?.text,
-                transcriptFingerprint = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptFingerprint else dto.transcript?.inkFingerprint,
-                transcriptLang = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptLang else (dto.transcript?.language ?: "en-US"),
-                transcriptEngine = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptEngine else (dto.transcript?.engine ?: "manual"),
-                transcriptEdited = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptEdited else (dto.transcript?.editedByUser ?: false),
-                transcriptUpdatedAt = if (DirtyChannel.TRANSCRIPT in localDirty) local.transcriptUpdatedAt else dto.transcript?.updatedAt?.let { IsoTime.fromIsoUtc(it) },
-                date = if (DirtyChannel.META in localDirty) local.date else dto.entryDate,
-                mood = if (DirtyChannel.META in localDirty) local.mood else dto.mood,
-                energy = if (DirtyChannel.META in localDirty) local.energy else dto.energy,
-                starred = if (DirtyChannel.META in localDirty) local.starred else dto.starred,
-                aiVisible = if (DirtyChannel.META in localDirty) local.aiVisible else dto.aiVisible,
-                serverRevision = dto.revision,
-                baseRevision = dto.revision,
-                textRev = dto.channelRevs.text,
-                inkRev = dto.channelRevs.ink,
-                transcriptRev = dto.channelRevs.transcript,
-                metaRev = dto.channelRevs.meta,
-            )
-            db.entryDao().upsert(merged)
-            if (DirtyChannel.META !in localDirty) {
-                db.entryDao().clearTags(dto.id)
-                val tags = dto.tags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().sorted()
-                if (tags.isNotEmpty()) {
-                    db.entryDao().insertTags(tags.map { EntryTagEntity(dto.id, it) })
-                }
-            }
-            return false
-        }
-
-        // Overlapping local unpushed edit vs remote edit: preserve local snapshot as conflict copy and accept remote canonical row.
         val localTags = db.entryDao().getTags(local.id)
-        val conflictId = UUID.randomUUID().toString()
-        val copyEntry = local.copy(
-            id = conflictId,
-            title = if (local.title.endsWith("(Conflict copy)")) local.title else "${local.title} (Conflict copy)",
-            conflictOfId = dto.id,
-            deletedAt = null,
-            serverRevision = 0,
-            baseRevision = 0,
-            syncState = EntryEntity.SYNC_CONFLICT,
-            dirtyChannels = "text,ink,transcript,meta",
-        )
-        db.entryDao().upsert(copyEntry)
-        if (localTags.isNotEmpty()) {
-            db.entryDao().insertTags(localTags.map { EntryTagEntity(conflictId, it) })
+        val localRefs = runCatching { SyncJson.decodeFromString<List<String>>(local.referencedEntryIdsJson) }
+            .getOrDefault(emptyList())
+        val localTranscript = if (local.transcriptText != null && local.transcriptFingerprint != null) {
+            TranscriptDto(
+                text = local.transcriptText,
+                engine = local.transcriptEngine,
+                language = local.transcriptLang,
+                editedByUser = local.transcriptEdited,
+                inkFingerprint = local.transcriptFingerprint,
+                updatedAt = IsoTime.toIsoUtc(local.transcriptUpdatedAt ?: local.updatedAt),
+            )
+        } else {
+            null
         }
-        db.syncDao().deleteOutboxForEntity("entry", local.id)
-        upsertSyncedEntryDto(dto, syncState = EntryEntity.SYNC_SYNCED)
-        return true
+        val localSnap = EntryMergeSnapshot(
+            entryDate = local.date,
+            title = local.title,
+            bodyMarkdown = local.bodyMd,
+            tags = localTags,
+            mood = local.mood,
+            energy = local.energy,
+            starred = local.starred,
+            aiVisible = local.aiVisible,
+            authorType = local.authorType,
+            authorName = local.authorName,
+            referencedEntryIds = localRefs,
+            inkFingerprint = local.inkFingerprint,
+            inkStrokeCount = local.inkStrokeCount,
+            transcript = localTranscript,
+            deletedAt = local.deletedAt,
+        )
+        val remoteSnap = EntryMergeSnapshot(
+            entryDate = dto.entryDate,
+            title = dto.title,
+            bodyMarkdown = dto.bodyMarkdown,
+            tags = dto.tags,
+            mood = dto.mood,
+            energy = dto.energy,
+            starred = dto.starred,
+            aiVisible = dto.aiVisible,
+            authorType = if (dto.authorType == EntryEntity.AUTHOR_AI) EntryEntity.AUTHOR_AI else EntryEntity.AUTHOR_HUMAN,
+            authorName = dto.authorName,
+            referencedEntryIds = dto.referencedEntryIds,
+            inkFingerprint = dto.inkFingerprint,
+            inkStrokeCount = dto.inkStrokeCount,
+            transcript = dto.transcript,
+            deletedAt = dto.deletedAt?.let { IsoTime.fromIsoUtc(it) },
+        )
+
+        when (val outcome = SyncMerger.smartMergeOnPull(remoteSnap, localSnap, localDirty, remoteDirty)) {
+            is SmartMergeOutcome.Merged -> {
+                val m = outcome.merged
+                val remainingDirtyCsv = DirtyChannel.formatCsv(outcome.localStillDirtyChannels)
+                val converged = outcome.localStillDirtyChannels.isEmpty()
+                val mergedEntity = local.copy(
+                    date = m.entryDate,
+                    title = m.title,
+                    bodyMd = m.bodyMarkdown,
+                    inkFingerprint = m.inkFingerprint,
+                    inkStrokeCount = m.inkStrokeCount,
+                    transcriptText = m.transcript?.text,
+                    transcriptFingerprint = m.transcript?.inkFingerprint,
+                    transcriptLang = m.transcript?.language ?: "en-US",
+                    transcriptEngine = m.transcript?.engine ?: "manual",
+                    transcriptEdited = m.transcript?.editedByUser ?: false,
+                    transcriptUpdatedAt = m.transcript?.updatedAt?.let { IsoTime.fromIsoUtc(it) },
+                    mood = m.mood,
+                    energy = m.energy,
+                    starred = m.starred,
+                    aiVisible = m.aiVisible,
+                    authorType = m.authorType,
+                    authorName = m.authorName,
+                    referencedEntryIdsJson = SyncJson.encodeToString(m.referencedEntryIds),
+                    serverRevision = dto.revision,
+                    baseRevision = dto.revision,
+                    textRev = dto.channelRevs.text,
+                    inkRev = dto.channelRevs.ink,
+                    transcriptRev = dto.channelRevs.transcript,
+                    metaRev = dto.channelRevs.meta,
+                    dirtyChannels = remainingDirtyCsv,
+                    syncState = if (converged) EntryEntity.SYNC_SYNCED else EntryEntity.SYNC_PENDING_UPSERT,
+                )
+                db.entryDao().upsert(mergedEntity)
+                db.entryDao().clearTags(dto.id)
+                val cleanTags = SyncMerger.sanitizeTags(m.tags)
+                if (cleanTags.isNotEmpty()) {
+                    db.entryDao().insertTags(cleanTags.map { EntryTagEntity(dto.id, it) })
+                }
+                if (converged) {
+                    db.syncDao().deleteOutboxForEntity("entry", dto.id)
+                } else {
+                    val existingOutbox = db.syncDao().findOutbox("entry", dto.id)
+                    if (existingOutbox != null) {
+                        db.syncDao().upsertOutbox(
+                            existingOutbox.copy(changedChannels = remainingDirtyCsv, lastError = null),
+                        )
+                    }
+                }
+                return PullReconcileResult.MERGED
+            }
+            is SmartMergeOutcome.Conflict -> {
+                // Overlapping unmergeable edit: preserve local snapshot as conflict copy and accept remote canonical row.
+                val conflictId = UUID.randomUUID().toString()
+                val copyEntry = local.copy(
+                    id = conflictId,
+                    title = if (local.title.endsWith("(Conflict copy)")) local.title else SyncMerger.sanitizeTitle("${local.title} (Conflict copy)"),
+                    conflictOfId = dto.id,
+                    deletedAt = null,
+                    serverRevision = 0,
+                    baseRevision = 0,
+                    syncState = EntryEntity.SYNC_CONFLICT,
+                    dirtyChannels = "text,ink,transcript,meta",
+                )
+                db.entryDao().upsert(copyEntry)
+                if (localTags.isNotEmpty()) {
+                    db.entryDao().insertTags(localTags.map { EntryTagEntity(conflictId, it) })
+                }
+                db.syncDao().deleteOutboxForEntity("entry", local.id)
+                upsertSyncedEntryDto(dto, syncState = EntryEntity.SYNC_SYNCED)
+                return PullReconcileResult.CONFLICT
+            }
+        }
     }
 
     private suspend fun applyPulledOpenLoop(dto: SyncOpenLoopDto) {
@@ -626,6 +815,9 @@ class SyncEngine(
             energy = dto.energy,
             starred = dto.starred,
             aiVisible = dto.aiVisible,
+            authorType = if (dto.authorType == EntryEntity.AUTHOR_AI) EntryEntity.AUTHOR_AI else EntryEntity.AUTHOR_HUMAN,
+            authorName = dto.authorName,
+            referencedEntryIdsJson = SyncJson.encodeToString(dto.referencedEntryIds),
             createdAt = IsoTime.fromIsoUtc(dto.createdAt),
             updatedAt = IsoTime.fromIsoUtc(dto.updatedAt),
             deletedAt = dto.deletedAt?.let { IsoTime.fromIsoUtc(it) },

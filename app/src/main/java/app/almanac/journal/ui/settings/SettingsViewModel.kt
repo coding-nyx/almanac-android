@@ -186,8 +186,15 @@ class SettingsViewModel(
             isSyncing.value = true
             when (val outcome = engine.syncNow()) {
                 is SyncOutcome.Synced -> {
-                    statusBanner.value = "Synced: ${outcome.pushed} pushed, ${outcome.pulled} pulled" +
-                        if (outcome.conflicts > 0) " (${outcome.conflicts} conflict copy)" else ""
+                    val parts = buildList {
+                        add("${outcome.pushed} pushed")
+                        add("${outcome.pulled} pulled")
+                        if (outcome.merged > 0) add("${outcome.merged} auto-merged")
+                        if (outcome.conflicts > 0) add("${outcome.conflicts} conflict copy")
+                        if (outcome.rejected > 0) add("${outcome.rejected} item warning")
+                    }
+                    statusBanner.value = "Synced: ${parts.joinToString(", ")}" +
+                        (outcome.warningMessage?.let { " — $it" } ?: "")
                 }
                 SyncOutcome.Unconfigured -> {
                     statusBanner.value = "Enable sync and enter a hub URL first."

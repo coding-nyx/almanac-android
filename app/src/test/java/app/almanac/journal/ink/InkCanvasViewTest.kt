@@ -113,4 +113,15 @@ class InkCanvasViewTest {
         assertEquals(60, undoCount)
         assertEquals(5, committed.size)
     }
+
+    @Test
+    fun adaptiveSimplificationShrinksDenseCollinearStrokesAndPreservesEndpoints() {
+        val dense = (0..100).map { i ->
+            InkPoint(x = 50f + i * 2f, y = 100f, pressure = 0.5f, dtMs = i * 4)
+        }
+        val simplified = InkCanvasView.simplifyStrokePoints(dense)
+        assertEquals(2, simplified.size)
+        assertEquals(dense.first(), simplified.first())
+        assertEquals(dense.last(), simplified.last())
+    }
 }

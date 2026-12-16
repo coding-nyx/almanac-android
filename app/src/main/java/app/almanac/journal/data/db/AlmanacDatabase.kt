@@ -25,7 +25,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         VaultBlobEntity::class,
         ConnectorSnapshotEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class AlmanacDatabase : RoomDatabase() {
@@ -203,6 +203,15 @@ abstract class AlmanacDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `entries` ADD COLUMN `authorType` TEXT NOT NULL DEFAULT 'human'")
+                db.execSQL("ALTER TABLE `entries` ADD COLUMN `authorName` TEXT")
+                db.execSQL("ALTER TABLE `entries` ADD COLUMN `referencedEntryIdsJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_entries_authorType_date` ON `entries` (`authorType`, `date`)")
+            }
+        }
+
         fun build(context: Context): AlmanacDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -210,7 +219,7 @@ abstract class AlmanacDatabase : RoomDatabase() {
                 DB_NAME,
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(AlmanacDbCallback)
                 .build()
 
@@ -229,7 +238,7 @@ abstract class AlmanacDatabase : RoomDatabase() {
                         setTransactionExecutor(executor)
                     }
                 }
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(AlmanacDbCallback)
                 .build()
     }

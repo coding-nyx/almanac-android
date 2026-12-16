@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Lock
@@ -38,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.almanac.journal.data.db.EntryEntity
 import app.almanac.journal.ui.theme.LocalAlmanacExtras
 import app.almanac.journal.ui.theme.stripMarkdownPreview
 
@@ -51,6 +53,7 @@ fun SearchScreen(
     val includePrivate by viewModel.includePrivate.collectAsStateWithLifecycle()
     val hasInkOnly by viewModel.hasInkOnly.collectAsStateWithLifecycle()
     val selectedTag by viewModel.selectedTag.collectAsStateWithLifecycle()
+    val authorTypeFilter by viewModel.authorTypeFilter.collectAsStateWithLifecycle()
     val availableTags by viewModel.availableTags.collectAsStateWithLifecycle()
     val results by viewModel.results.collectAsStateWithLifecycle()
     val extras = LocalAlmanacExtras.current
@@ -93,6 +96,17 @@ fun SearchScreen(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            FilterChip(
+                selected = authorTypeFilter == EntryEntity.AUTHOR_HUMAN,
+                onClick = { viewModel.selectAuthorType(EntryEntity.AUTHOR_HUMAN) },
+                label = { Text("Human") },
+            )
+            FilterChip(
+                selected = authorTypeFilter == EntryEntity.AUTHOR_AI,
+                onClick = { viewModel.selectAuthorType(EntryEntity.AUTHOR_AI) },
+                label = { Text("AI") },
+                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
+            )
             FilterChip(
                 selected = hasInkOnly,
                 onClick = { viewModel.setHasInkOnly(!hasInkOnly) },
@@ -170,11 +184,29 @@ fun SearchScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = hit.entry.date,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = hit.entry.date,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    if (hit.entry.isAiEntry) {
+                                        Icon(
+                                            Icons.Default.AutoAwesome,
+                                            contentDescription = "AI Commentary",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = hit.entry.authorName?.takeIf { it.isNotBlank() } ?: "AI",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     if (!hit.entry.aiVisible) {
                                         Icon(

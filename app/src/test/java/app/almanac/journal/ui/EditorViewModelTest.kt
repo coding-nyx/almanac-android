@@ -46,7 +46,7 @@ class EditorViewModelTest {
             ApplicationProvider.getApplicationContext<Context>(),
             executor = testDispatcher.asExecutor(),
         )
-        repo = JournalRepository(db)
+        repo = JournalRepository(db, computeDispatcher = testDispatcher)
     }
 
     @After
@@ -57,7 +57,7 @@ class EditorViewModelTest {
 
     @Test
     fun debouncedAutosaveAndImmediatePauseFlushNeverDropEdits() = runTest(testDispatcher) {
-        val vm = EditorViewModel(repo, entryId = null, initialDate = "2026-10-20")
+        val vm = EditorViewModel(repo, entryId = null, initialDate = "2026-10-20", computeDispatcher = testDispatcher)
         vm.updateTitle("Evening thoughts")
         vm.updateBody("Quiet rain outside.")
         vm.flushNow()
@@ -77,7 +77,7 @@ class EditorViewModelTest {
             .copy(inkFingerprint = fp1, inkStrokeCount = 1, transcriptText = "Old transcription", transcriptFingerprint = fp1)
         repo.upsertEntry(entry, emptyList(), InkDocument(strokes = listOf(stroke1)), setOf(DirtyChannel.INK))
 
-        val vm = EditorViewModel(repo, entryId = "e-ink", initialDate = "2026-10-20")
+        val vm = EditorViewModel(repo, entryId = "e-ink", initialDate = "2026-10-20", computeDispatcher = testDispatcher)
         advanceUntilIdle()
         assertFalse(vm.uiState.value.isTranscriptStale)
 
@@ -99,7 +99,7 @@ class EditorViewModelTest {
             .copy(conflictOfId = "e-orig", syncState = "CONFLICT")
         repo.upsertEntry(copy, emptyList(), null, setOf(DirtyChannel.TEXT))
 
-        val vm = EditorViewModel(repo, entryId = "e-copy", initialDate = "2026-10-20")
+        val vm = EditorViewModel(repo, entryId = "e-copy", initialDate = "2026-10-20", computeDispatcher = testDispatcher)
         advanceUntilIdle()
         vm.togglePrivate()
         vm.resolveConflict(ConflictResolution.KEEP_BOTH)
@@ -110,5 +110,27 @@ class EditorViewModelTest {
         assertFalse(updated.aiVisible)
         assertNull(updated.conflictOfId)
         assertEquals("PENDING_UPSERT", updated.syncState)
+    }
+
+    @Test
+    fun mergeBothResolutionCombinesIntoCanonicalAndArchivesConflictCopy() = runTest(testDispatcher) {
+        val canonical = EntryEntity.newLocal("e-orig", "2026-12-16", "Original", "Server notes", 100L)
+            .copy(serverRevision = 2, baseRevision = 2, syncState = EntryEntity.SYNC_SYNCED)
+        db.entryDao().upsert(canonical)
+        val copy = EntryEntity.newLocal("e-copy-2", "2026-12-16", "Original (Conflict copy)", "Local notes", 200L)
+            .copy(conflictOfId = "e-orig", syncState = EntryEntity.SYNC_CONFLICT)
+        repo.upsertEntry(copy, listOf("android"), null, setOf(DirtyChannel.TEXT, DirtyChannel.META))
+
+        val vm = EditorViewModel(repo, entryId = "e-copy-2", initialDate = "2026-12-16", computeDispatcher = testDispatcher)
+        advanceUntilIdle()
+        vm.resolveConflict(ConflictResolution.MERGE_BOTH("Combined Title", "Server notes\n\n---\n\nLocal notes"))
+        advanceUntilIdle()
+
+        val updatedCanonical = db.entryDao().getRaw("e-orig")!!
+        assertEquals("Combined Title", updatedCanonical.title)
+        assertEquals("Server notes\n\n---\n\nLocal notes", updatedCanonical.bodyMd)
+        assertEquals(2L, updatedCanonical.baseRevision)
+        assertEquals(listOf("android"), db.entryDao().getTags("e-orig"))
+        assertNotNull(db.entryDao().getRaw("e-copy-2")?.deletedAt)
     }
 }

@@ -141,4 +141,70 @@ class SyncEngineTest {
         assertEquals(SyncOutcome.AuthFailed, outcome)
         assertEquals(1, db.syncDao().pendingOutbox().size)
     }
+
+    @Test
+    fun selfHealsLegacyFloat32FingerprintMismatchAndContinuesPullOnPerItemRejection() = runTest {
+        val doc = InkDocument(
+            strokes = listOf(
+                InkStroke("s1", InkColorToken.INK, 3.5f, listOf(InkPoint(123.445f, 200.5f, 0.5f, 0))),
+            ),
+        )
+        val legacyFp = InkFingerprint.computeFloat32Legacy(doc.strokes)
+        val canonicalFp = InkFingerprint.compute(doc.strokes)
+        val json = InkJson.encodeToString(doc)
+
+        // Seed a legacy-hashed blob & entry simulating an existing tablet before upgrade
+        db.inkBlobDao().upsert(
+            app.almanac.journal.data.db.InkBlobEntity(
+                fingerprint = legacyFp,
+                payloadJson = json,
+                byteSize = json.toByteArray(Charsets.UTF_8).size,
+                strokeCount = 1,
+                syncedToServer = false,
+                createdAt = 1000L,
+            ),
+        )
+        val entry = EntryEntity.newLocal("e-heal", "2026-12-16", "Tablet Ink", "", 1000L).copy(
+            inkFingerprint = legacyFp,
+            inkStrokeCount = 1,
+        )
+        repo.upsertEntry(entry, emptyList(), null, setOf(DirtyChannel.INK, DirtyChannel.META))
+        val mid = db.syncDao().pendingOutbox().single().mutationId
+
+        // 1. PUT under legacyFp -> 400 fingerprint_mismatch
+        server.enqueue(
+            MockResponse().setResponseCode(400)
+                .setBody("""{"ok":false,"error":{"code":"fingerprint_mismatch","message":"expected $canonicalFp"}}"""),
+        )
+        // 2. Self-healed retry PUT under canonicalFp -> 200 OK
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"ok":true,"fingerprint":"$canonicalFp","strokeCount":1,"byteSize":100}"""),
+        )
+        // 3. Push succeeds with healed fingerprint
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {"ok":true,"results":[{"mutationId":"$mid","entity":"entry","id":"e-heal","status":"applied","record":{"id":"e-heal","entryDate":"2026-12-16","title":"Tablet Ink","bodyMarkdown":"","tags":[],"mood":null,"energy":null,"starred":false,"aiVisible":true,"authorType":"human","authorName":null,"referencedEntryIds":[],"inkFingerprint":"$canonicalFp","inkStrokeCount":1,"transcript":null,"conflictOfId":null,"revision":1,"syncSeq":5,"channelRevs":{"text":1,"ink":1,"transcript":1,"meta":1},"createdAt":"2026-12-16T00:00:01.000Z","updatedAt":"2026-12-16T00:00:01.000Z","deletedAt":null}}]}
+                """.trimIndent(),
+            ),
+        )
+        // 4. Pull returns an AI commentary entry citing e-heal
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {"ok":true,"cursor":6,"hasMore":false,"serverTime":"2026-12-16T00:00:05.000Z","entries":[{"id":"e-ai-1","entryDate":"2026-12-16","title":"AI Commentary · 2026-12-16","bodyMarkdown":"Nice sketch today.","tags":["reflection"],"mood":null,"energy":null,"starred":false,"aiVisible":true,"authorType":"ai","authorName":"Almanac AI","referencedEntryIds":["e-heal"],"inkFingerprint":null,"inkStrokeCount":0,"transcript":null,"conflictOfId":null,"revision":1,"syncSeq":6,"channelRevs":{"text":1,"ink":1,"transcript":1,"meta":1},"createdAt":"2026-12-16T00:00:04.000Z","updatedAt":"2026-12-16T00:00:04.000Z","deletedAt":null}],"openLoops":[],"reviews":[],"proposals":[]}
+                """.trimIndent(),
+            ),
+        )
+
+        val outcome = engine.syncNow() as SyncOutcome.Synced
+        assertEquals(1, outcome.pushed)
+        assertEquals(1, outcome.pulled)
+        assertEquals(canonicalFp, db.entryDao().getRaw("e-heal")?.inkFingerprint)
+        val aiEntry = db.entryDao().getRaw("e-ai-1")!!
+        assertEquals(EntryEntity.AUTHOR_AI, aiEntry.authorType)
+        assertEquals("Almanac AI", aiEntry.authorName)
+        assertTrue(aiEntry.referencedEntryIdsJson.contains("e-heal"))
+    }
 }

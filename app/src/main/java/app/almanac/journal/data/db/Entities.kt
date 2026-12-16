@@ -28,7 +28,10 @@ enum class DirtyChannel(val wire: String) {
 
 @Entity(
     tableName = "entries",
-    indices = [Index(value = ["date"])],
+    indices = [
+        Index(value = ["date"]),
+        Index(value = ["authorType", "date"]),
+    ],
 )
 data class EntryEntity(
     @PrimaryKey val id: String,
@@ -47,6 +50,9 @@ data class EntryEntity(
     val energy: Int? = null,
     val starred: Boolean = false,
     val aiVisible: Boolean = true,
+    val authorType: String = AUTHOR_HUMAN,
+    val authorName: String? = null,
+    val referencedEntryIdsJson: String = "[]",
     val createdAt: Long,
     val updatedAt: Long,
     val deletedAt: Long? = null,
@@ -60,6 +66,9 @@ data class EntryEntity(
     val transcriptRev: Int = 1,
     val metaRev: Int = 1,
 ) {
+    val isAiEntry: Boolean
+        get() = authorType == AUTHOR_AI
+
     val transcriptStatus: String
         get() = when {
             inkFingerprint == null || transcriptText == null -> "none"
@@ -68,6 +77,9 @@ data class EntryEntity(
         }
 
     companion object {
+        const val AUTHOR_HUMAN = "human"
+        const val AUTHOR_AI = "ai"
+
         const val SYNC_SYNCED = "SYNCED"
         const val SYNC_PENDING_UPSERT = "PENDING_UPSERT"
         const val SYNC_PENDING_DELETE = "PENDING_DELETE"
@@ -79,11 +91,17 @@ data class EntryEntity(
             title: String,
             bodyMd: String,
             nowMs: Long = System.currentTimeMillis(),
+            authorType: String = AUTHOR_HUMAN,
+            authorName: String? = null,
+            referencedEntryIdsJson: String = "[]",
         ): EntryEntity = EntryEntity(
             id = id,
             date = date,
             title = title,
             bodyMd = bodyMd,
+            authorType = authorType,
+            authorName = authorName,
+            referencedEntryIdsJson = referencedEntryIdsJson,
             createdAt = nowMs,
             updatedAt = nowMs,
         )

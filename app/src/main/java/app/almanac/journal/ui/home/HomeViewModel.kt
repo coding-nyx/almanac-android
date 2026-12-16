@@ -8,6 +8,8 @@ import app.almanac.journal.data.db.EntryEntity
 import app.almanac.journal.data.db.EntryWithTags
 import app.almanac.journal.data.db.OpenLoopEntity
 import app.almanac.journal.data.db.SyncStateEntity
+import app.almanac.journal.sync.SyncEngine
+import app.almanac.journal.sync.SyncOutcome
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,9 +28,12 @@ data class HomeUiState(
     val selectedDayEntries: List<EntryWithTags> = emptyList(),
     val onThisDay: List<EntryEntity> = emptyList(),
     val openLoops: List<OpenLoopEntity> = emptyList(),
+    val conflictEntries: List<EntryWithTags> = emptyList(),
     val pendingProposalsCount: Int = 0,
     val syncState: SyncStateEntity? = null,
     val outboxCount: Int = 0,
+    val isSyncingNow: Boolean = false,
+    val syncFeedback: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -36,11 +41,14 @@ class HomeViewModel(
     private val repo: JournalRepository,
     private val db: AlmanacDatabase,
     initialDate: LocalDate = LocalDate.now(),
+    private val syncEngine: SyncEngine? = null,
     private val onSyncRequested: () -> Unit = {},
 ) : ViewModel() {
 
     private val selectedDate = MutableStateFlow(initialDate)
     private val displayedMonth = MutableStateFlow(YearMonth.from(initialDate))
+    private val isSyncingNow = MutableStateFlow(false)
+    private val syncFeedback = MutableStateFlow<String?>(null)
 
     private val dayEntriesFlow = selectedDate.flatMapLatest { d ->
         repo.observeEntriesForDate(d.toString())
@@ -77,6 +85,12 @@ class HomeViewModel(
         state.copy(syncState = sync)
     }.combine(db.syncDao().observeOutboxCount()) { state, outbox ->
         state.copy(outboxCount = outbox)
+    }.combine(repo.observeConflictEntries()) { state, conflicts ->
+        state.copy(conflictEntries = conflicts)
+    }.combine(isSyncingNow) { state, syncing ->
+        state.copy(isSyncingNow = syncing)
+    }.combine(syncFeedback) { state, msg ->
+        state.copy(syncFeedback = msg)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -103,6 +117,34 @@ class HomeViewModel(
         val today = LocalDate.now()
         selectedDate.value = today
         displayedMonth.value = YearMonth.from(today)
+    }
+
+    fun syncNow() {
+        val engine = syncEngine
+        if (engine == null) {
+            onSyncRequested()
+            return
+        }
+        viewModelScope.launch {
+            isSyncingNow.value = true
+            syncFeedback.value = null
+            when (val outcome = engine.syncNow()) {
+                is SyncOutcome.Synced -> {
+                    val parts = buildList {
+                        add("${outcome.pushed} pushed")
+                        add("${outcome.pulled} pulled")
+                        if (outcome.merged > 0) add("${outcome.merged} auto-merged")
+                        if (outcome.conflicts > 0) add("${outcome.conflicts} conflict(s)")
+                        if (outcome.rejected > 0) add("${outcome.rejected} item warning(s)")
+                    }
+                    syncFeedback.value = "Synced: ${parts.joinToString(", ")}"
+                }
+                SyncOutcome.Unconfigured -> syncFeedback.value = "Configure Almanac Hub in Settings first."
+                SyncOutcome.AuthFailed -> syncFeedback.value = "Authentication failed (401). Check bearer token."
+                is SyncOutcome.TransientError -> syncFeedback.value = outcome.message
+            }
+            isSyncingNow.value = false
+        }
     }
 
     fun resolveLoop(loopId: String) {

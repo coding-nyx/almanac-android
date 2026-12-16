@@ -32,6 +32,9 @@ class SearchViewModel(
     private val _selectedTag = MutableStateFlow<String?>(null)
     val selectedTag: StateFlow<String?> = _selectedTag.asStateFlow()
 
+    private val _authorTypeFilter = MutableStateFlow<String?>(null)
+    val authorTypeFilter: StateFlow<String?> = _authorTypeFilter.asStateFlow()
+
     val availableTags: StateFlow<List<String>> = repo.observeAllActiveTags()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -40,14 +43,16 @@ class SearchViewModel(
         _includePrivate,
         _hasInkOnly,
         _selectedTag,
-    ) { q, incPriv, inkOnly, tag ->
-        Quad(q, incPriv, inkOnly, tag)
-    }.flatMapLatest { (q, incPriv, inkOnly, tag) ->
+        _authorTypeFilter,
+    ) { q, incPriv, inkOnly, tag, author ->
+        FilterSpec(q, incPriv, inkOnly, tag, author)
+    }.flatMapLatest { (q, incPriv, inkOnly, tag, author) ->
         repo.searchEntries(
             query = q,
             includePrivate = incPriv,
             hasInkOnly = inkOnly,
             requiredTag = tag,
+            authorTypeFilter = author,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -67,10 +72,15 @@ class SearchViewModel(
         _selectedTag.value = if (_selectedTag.value == tag) null else tag
     }
 
-    private data class Quad(
+    fun selectAuthorType(authorType: String?) {
+        _authorTypeFilter.value = if (_authorTypeFilter.value == authorType) null else authorType
+    }
+
+    private data class FilterSpec(
         val query: String,
         val includePrivate: Boolean,
         val hasInkOnly: Boolean,
         val tag: String?,
+        val authorType: String?,
     )
 }

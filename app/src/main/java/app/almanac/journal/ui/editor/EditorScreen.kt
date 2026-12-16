@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Close
@@ -104,6 +105,7 @@ fun EditorScreen(
     oledPaper: Boolean = false,
     lockEnabled: Boolean,
     onNavigateBack: () -> Unit,
+    onOpenEntry: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -213,6 +215,17 @@ fun EditorScreen(
                         .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 84.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (state.isAiEntry) {
+                        AiEntryBanner(
+                            authorName = state.authorName,
+                            referencedEntries = state.referencedEntries,
+                            onOpenEntry = { refId ->
+                                viewModel.flushNow()
+                                onOpenEntry(refId)
+                            },
+                        )
+                    }
+
                     if (!state.aiVisible) {
                         PrivateBanner(extras = extras)
                     }
@@ -323,6 +336,17 @@ fun EditorScreen(
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (state.isAiEntry) {
+                        AiEntryBanner(
+                            authorName = state.authorName,
+                            referencedEntries = state.referencedEntries,
+                            onOpenEntry = { refId ->
+                                viewModel.flushNow()
+                                onOpenEntry(refId)
+                            },
+                        )
+                    }
+
                     if (!state.aiVisible) {
                         PrivateBanner(extras = extras)
                     }
@@ -351,6 +375,11 @@ fun EditorScreen(
                         hasTranscript = !state.transcriptText.isNullOrBlank(),
                         isTranscriptStale = state.isTranscriptStale,
                         isTranscribing = transcriptionState.isRunning && transcriptionState.activeEntryId == state.entryId,
+                        transcriptionProgressText = if (transcriptionState.activeEntryId == state.entryId) {
+                            transcriptionState.progressText
+                        } else {
+                            null
+                        },
                         onStrokesChanged = viewModel::updateStrokes,
                         onTranscribeClick = { viewModel.requestTranscription() },
                         onOpenTranscriptClick = { showTranscriptSheet = true },
@@ -452,6 +481,70 @@ fun EditorScreen(
             onResolve = viewModel::resolveConflict,
             onDismiss = { showConflictSheet = false },
         )
+    }
+}
+
+@Composable
+private fun AiEntryBanner(
+    authorName: String?,
+    referencedEntries: List<ReferencedEntrySummary>,
+    onOpenEntry: (String) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "AI Commentary${authorName?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            if (referencedEntries.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Commenting on:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
+                    referencedEntries.forEach { ref ->
+                        AssistChip(
+                            onClick = { onOpenEntry(ref.id) },
+                            label = {
+                                Text(
+                                    text = ref.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

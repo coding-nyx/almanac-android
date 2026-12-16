@@ -17,7 +17,8 @@ object InkFingerprint {
         return floor(c * 10000.0 + 0.5).toInt()
     }
 
-    fun canonicalBytes(doc: InkDocument): ByteArray {
+    fun canonicalBytes(doc: InkDocument, float32Legacy: Boolean = false): ByteArray {
+        fun asDouble(v: Float): Double = if (float32Legacy) v.toDouble() else v.toString().toDouble()
         val totalPoints = doc.strokes.sumOf { it.points.size }
         val out = ByteArrayOutputStream(15 + 12 + doc.strokes.size * 9 + totalPoints * 14)
         fun u8(v: Int) = out.write(v and 0xff)
@@ -39,13 +40,13 @@ object InkFingerprint {
         for (stroke in doc.strokes) {
             require(stroke.width.isFinite()) { "Non-finite width" }
             u8(stroke.colorToken.code)
-            u32(q100(stroke.width.toDouble(), 0.5, 200.0))
+            u32(q100(asDouble(stroke.width), 0.5, 200.0))
             u32(stroke.points.size)
             for (p in stroke.points) {
                 require(p.x.isFinite() && p.y.isFinite() && p.pressure.isFinite()) { "Non-finite point" }
-                u32(q100(p.x.toDouble(), 0.0, 1000.0))
-                u32(q100(p.y.toDouble(), 0.0, 1400.0))
-                u16(q10000(p.pressure.toDouble(), 0.0, 1.0))
+                u32(q100(asDouble(p.x), 0.0, 1000.0))
+                u32(q100(asDouble(p.y), 0.0, 1400.0))
+                u16(q10000(asDouble(p.pressure), 0.0, 1.0))
                 u32(p.dtMs.coerceIn(0, 86_400_000))
             }
         }
@@ -54,7 +55,16 @@ object InkFingerprint {
 
     fun compute(strokes: List<InkStroke>): String {
         val doc = InkDocument(version = 2, pageWidth = 1000, pageHeight = 1400, strokes = strokes)
-        val digest = MessageDigest.getInstance("SHA-256").digest(canonicalBytes(doc))
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonicalBytes(doc, float32Legacy = false))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    /**
+     * Legacy v1.1.0 float32-widened fingerprint for verifying blobs created by older Android builds.
+     */
+    fun computeFloat32Legacy(strokes: List<InkStroke>): String {
+        val doc = InkDocument(version = 2, pageWidth = 1000, pageHeight = 1400, strokes = strokes)
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonicalBytes(doc, float32Legacy = true))
         return digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }

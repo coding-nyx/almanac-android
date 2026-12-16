@@ -62,6 +62,7 @@ fun InkStudio(
     hasTranscript: Boolean,
     isTranscriptStale: Boolean,
     isTranscribing: Boolean,
+    transcriptionProgressText: String? = null,
     onStrokesChanged: (List<InkStroke>) -> Unit,
     onTranscribeClick: () -> Unit,
     onOpenTranscriptClick: () -> Unit,
@@ -173,7 +174,7 @@ fun InkStudio(
                             if (isTranscribing) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                    Text("Transcribing…")
+                                    Text(transcriptionProgressText ?: "Transcribing…")
                                 }
                             } else {
                                 Text("Transcribe")

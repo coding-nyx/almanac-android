@@ -33,7 +33,11 @@ class TranscriptionControllerTest {
     fun neverInitializesSdkWithoutConsentAndPassesTimedStrokes() = runTest(testDispatcher) {
         var created = 0
         val fake = FakeTranscriber(downloaded = false, output = "Morning reflection")
-        val controller = TranscriptionController(InMemoryConsentStore(), factory = { created++; fake })
+        val controller = TranscriptionController(
+            InMemoryConsentStore(),
+            factory = { created++; fake },
+            workerDispatcher = testDispatcher,
+        )
         assertFalse(controller.hasConsent())
         assertEquals(0, created)
 
@@ -54,7 +58,11 @@ class TranscriptionControllerTest {
     fun cancelInFlightDiscardsLateResult() = runTest(testDispatcher) {
         val gate = CompletableDeferred<String>()
         val fake = FakeTranscriber(downloaded = true, deferred = gate)
-        val controller = TranscriptionController(InMemoryConsentStore(initial = true), factory = { fake })
+        val controller = TranscriptionController(
+            InMemoryConsentStore(initial = true),
+            factory = { fake },
+            workerDispatcher = testDispatcher,
+        )
         var invoked = false
         controller.start("e-1", sampleStrokes()) { invoked = true }
         runCurrent()

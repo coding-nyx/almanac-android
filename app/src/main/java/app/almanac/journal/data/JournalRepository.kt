@@ -18,13 +18,20 @@ import app.almanac.journal.ink.InkDocument
 import app.almanac.journal.ink.InkFingerprint
 import app.almanac.journal.ink.InkJson
 import app.almanac.journal.ink.InkValidator
+import app.almanac.journal.sync.SyncMerger
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import java.util.UUID
 
-class JournalRepository(private val db: AlmanacDatabase) {
+class JournalRepository(
+    private val db: AlmanacDatabase,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
 
     fun observeEntriesForDate(date: String): Flow<List<EntryWithTags>> =
         db.entryDao().observeForDate(date)
@@ -41,11 +48,15 @@ class JournalRepository(private val db: AlmanacDatabase) {
     fun observeAllActiveEntries(): Flow<List<EntryWithTags>> =
         db.entryDao().observeAllActive()
 
+    fun observeConflictEntries(): Flow<List<EntryWithTags>> =
+        db.entryDao().observeConflictEntries()
+
     fun searchEntries(
         query: String,
         includePrivate: Boolean = true,
         hasInkOnly: Boolean = false,
         requiredTag: String? = null,
+        authorTypeFilter: String? = null,
     ): Flow<List<EntrySearchResult>> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
@@ -53,7 +64,8 @@ class JournalRepository(private val db: AlmanacDatabase) {
                 list.filter { item ->
                     (includePrivate || item.entry.aiVisible) &&
                         (!hasInkOnly || item.entry.inkFingerprint != null) &&
-                        (requiredTag == null || requiredTag in item.tags)
+                        (requiredTag == null || requiredTag in item.tags) &&
+                        (authorTypeFilter == null || item.entry.authorType == authorTypeFilter)
                 }.map { item ->
                     EntrySearchResult(
                         entry = item.entry,
@@ -68,6 +80,7 @@ class JournalRepository(private val db: AlmanacDatabase) {
         if (ftsQuery.isEmpty()) {
             return kotlinx.coroutines.flow.flowOf(emptyList())
         }
+        val args = mutableListOf<Any>(ftsQuery)
         val sql = buildString {
             append(
                 """
@@ -78,13 +91,17 @@ class JournalRepository(private val db: AlmanacDatabase) {
             )
             if (!includePrivate) append(" AND e.aiVisible = 1")
             if (hasInkOnly) append(" AND e.inkFingerprint IS NOT NULL")
+            if (authorTypeFilter != null) {
+                append(" AND e.authorType = ?")
+                args += authorTypeFilter
+            }
             if (db.isFts5Supported()) {
                 append(" ORDER BY bm25(entries_fts), e.date DESC, e.updatedAt DESC LIMIT 100")
             } else {
                 append(" ORDER BY e.date DESC, e.updatedAt DESC LIMIT 100")
             }
         }
-        val supportQuery = SimpleSQLiteQuery(sql, arrayOf(ftsQuery))
+        val supportQuery = SimpleSQLiteQuery(sql, args.toTypedArray())
         return combine(
             db.entryDao().searchFts(supportQuery),
             db.entryDao().observeAllActive(),
@@ -123,14 +140,11 @@ class JournalRepository(private val db: AlmanacDatabase) {
         tags: List<String>,
         inkDoc: InkDocument?,
         changedChannels: Set<DirtyChannel>,
-    ) {
-        val canonicalTags = tags
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .sorted()
+        clearConflict: Boolean = false,
+    ): EntryEntity {
+        val canonicalTags = SyncMerger.sanitizeTags(tags)
 
-        var preparedEntry = entry
+        var preparedEntry = entry.copy(title = SyncMerger.sanitizeTitle(entry.title))
         var blobToInsert: InkBlobEntity? = null
 
         if (inkDoc != null) {
@@ -140,10 +154,13 @@ class JournalRepository(private val db: AlmanacDatabase) {
                     inkStrokeCount = 0,
                 )
             } else {
-                val json = InkJson.encodeToString(inkDoc)
-                val bytes = json.toByteArray(Charsets.UTF_8)
-                InkValidator.validate(inkDoc, jsonByteSize = bytes.size)
-                val fp = InkFingerprint.compute(inkDoc.strokes)
+                val (json, bytes, fp) = withContext(computeDispatcher) {
+                    val encoded = InkJson.encodeToString(inkDoc)
+                    val encodedBytes = encoded.toByteArray(Charsets.UTF_8)
+                    InkValidator.validate(inkDoc, jsonByteSize = encodedBytes.size)
+                    val computedFp = InkFingerprint.compute(inkDoc.strokes)
+                    Triple(encoded, encodedBytes, computedFp)
+                }
                 preparedEntry = preparedEntry.copy(
                     inkFingerprint = fp,
                     inkStrokeCount = inkDoc.strokes.size,
@@ -159,38 +176,63 @@ class JournalRepository(private val db: AlmanacDatabase) {
             }
         }
 
+        lateinit var savedEntry: EntryEntity
         db.withTransaction {
             if (blobToInsert != null) {
                 db.inkBlobDao().insertIgnore(blobToInsert)
             }
 
+            // Guard against stale ViewModel revision snapshots overwriting newer synced server revisions.
+            val existingDb = db.entryDao().getRaw(preparedEntry.id)
+            val useDbRevs = existingDb != null && existingDb.serverRevision > preparedEntry.serverRevision
+            val mergedServerRev = if (useDbRevs) existingDb!!.serverRevision else preparedEntry.serverRevision
+            val mergedBaseRev = if (useDbRevs) existingDb!!.baseRevision else preparedEntry.baseRevision
+            val mergedTextRev = if (useDbRevs) existingDb!!.textRev else preparedEntry.textRev
+            val mergedInkRev = if (useDbRevs) existingDb!!.inkRev else preparedEntry.inkRev
+            val mergedTranscriptRev = if (useDbRevs) existingDb!!.transcriptRev else preparedEntry.transcriptRev
+            val mergedMetaRev = if (useDbRevs) existingDb!!.metaRev else preparedEntry.metaRev
+
             val existingOutbox = db.syncDao().findOutbox("entry", preparedEntry.id)
             val existingChannels = existingOutbox?.let { DirtyChannel.parseCsv(it.changedChannels) } ?: emptySet()
+            val existingDbChannels = existingDb?.let { DirtyChannel.parseCsv(it.dirtyChannels) } ?: emptySet()
             val existingEntryChannels = DirtyChannel.parseCsv(preparedEntry.dirtyChannels)
-            val mergedChannels = existingChannels + existingEntryChannels + changedChannels
+            val mergedChannels = existingChannels + existingDbChannels + existingEntryChannels + changedChannels
             val channelCsv = DirtyChannel.formatCsv(mergedChannels)
 
             val finalEntry = preparedEntry.copy(
+                serverRevision = mergedServerRev,
+                baseRevision = mergedBaseRev,
+                textRev = mergedTextRev,
+                inkRev = mergedInkRev,
+                transcriptRev = mergedTranscriptRev,
+                metaRev = mergedMetaRev,
+                conflictOfId = if (clearConflict) null else preparedEntry.conflictOfId,
                 dirtyChannels = channelCsv,
                 syncState = when {
                     preparedEntry.deletedAt != null -> EntryEntity.SYNC_PENDING_DELETE
-                    preparedEntry.syncState == EntryEntity.SYNC_CONFLICT -> EntryEntity.SYNC_CONFLICT
+                    !clearConflict && preparedEntry.syncState == EntryEntity.SYNC_CONFLICT -> EntryEntity.SYNC_CONFLICT
                     else -> EntryEntity.SYNC_PENDING_UPSERT
                 },
             )
             db.entryDao().upsert(finalEntry)
+            savedEntry = finalEntry
             db.entryDao().clearTags(finalEntry.id)
             if (canonicalTags.isNotEmpty()) {
                 db.entryDao().insertTags(canonicalTags.map { EntryTagEntity(finalEntry.id, it) })
             }
 
-            if (mergedChannels.isNotEmpty() || finalEntry.deletedAt != null) {
+            if (mergedChannels.isNotEmpty() || finalEntry.deletedAt != null || clearConflict) {
+                val outboxPayload = if (clearConflict || existingOutbox?.payloadJson?.contains("clearConflict") == true) {
+                    """{"clearConflict":true}"""
+                } else {
+                    "{}"
+                }
                 val outbox = SyncOutboxEntity(
                     mutationId = UUID.randomUUID().toString(),
                     entityType = "entry",
                     entityId = finalEntry.id,
                     changedChannels = channelCsv,
-                    payloadJson = "{}",
+                    payloadJson = outboxPayload,
                     createdAt = existingOutbox?.createdAt ?: finalEntry.updatedAt,
                     attempts = 0,
                     lastError = null,
@@ -201,6 +243,7 @@ class JournalRepository(private val db: AlmanacDatabase) {
                 db.syncDao().upsertOutbox(outbox)
             }
         }
+        return savedEntry
     }
 
     suspend fun softDeleteEntry(id: String, nowMs: Long = System.currentTimeMillis()) {
