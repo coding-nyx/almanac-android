@@ -97,7 +97,7 @@ class SoulVaultDatabaseTest {
         val hits = soulRepo.searchRecords("Clarity").first()
         assertEquals(listOf("s-1"), hits.map { it.id })
 
-        // Attach Sapphire link
+        // Attach Sapphire link (default relation = "related") and typed relation ("promotes_to")
         soulRepo.upsertExternalLink(
             ExternalLinkEntity(
                 id = "l-1",
@@ -111,6 +111,22 @@ class SoulVaultDatabaseTest {
                 updatedAt = 400L,
             ),
         )
+        soulRepo.upsertExternalLink(
+            ExternalLinkEntity(
+                id = "l-2",
+                sourceType = "open_loop",
+                sourceId = "loop-1",
+                app = "sapphire",
+                entityType = "work_item",
+                externalId = "SAP-42",
+                relation = "promotes_to",
+                label = "Ship Ecosystem Sync",
+                createdAt = 410L,
+                updatedAt = 410L,
+            ),
+        )
+        assertEquals("related", db.externalLinkDao().get("l-1")?.relation)
+        assertEquals("promotes_to", db.externalLinkDao().get("l-2")?.relation)
 
         val md = soulRepo.compileSoulMarkdown(
             records = db.soulRecordDao().getAllActive(),

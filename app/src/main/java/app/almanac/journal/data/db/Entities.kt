@@ -287,6 +287,7 @@ data class ExternalLinkEntity(
     val app: String,
     val entityType: String,
     val externalId: String,
+    val relation: String = "related",
     val label: String,
     val urlPath: String = "",
     val metadataJson: String = "{}",

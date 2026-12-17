@@ -25,7 +25,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         VaultBlobEntity::class,
         ConnectorSnapshotEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class AlmanacDatabase : RoomDatabase() {
@@ -212,6 +212,12 @@ abstract class AlmanacDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `external_links` ADD COLUMN `relation` TEXT NOT NULL DEFAULT 'related'")
+            }
+        }
+
         fun build(context: Context): AlmanacDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -219,7 +225,7 @@ abstract class AlmanacDatabase : RoomDatabase() {
                 DB_NAME,
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .addCallback(AlmanacDbCallback)
                 .build()
 
@@ -238,7 +244,7 @@ abstract class AlmanacDatabase : RoomDatabase() {
                         setTransactionExecutor(executor)
                     }
                 }
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .addCallback(AlmanacDbCallback)
                 .build()
     }
