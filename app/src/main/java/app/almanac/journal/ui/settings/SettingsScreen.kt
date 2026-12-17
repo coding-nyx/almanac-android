@@ -125,7 +125,7 @@ fun SettingsScreen(
                     value = state.hubBaseUrl,
                     onValueChange = viewModel::updateHubUrl,
                     label = { Text("Hub Base URL") },
-                    placeholder = { Text("https://box.tailnet.ts.net/journal") },
+                    placeholder = { Text("https://hub.mullet-pantone.ts.net/almanac/journal") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

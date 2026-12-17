@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -19,8 +22,8 @@ android {
         applicationId = "app.almanac.journal"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         providers.gradleProperty("almanacAbis").orNull?.let { value ->
@@ -31,6 +34,28 @@ android {
             ndk {
                 abiFilters.addAll(selected)
             }
+        }
+    }
+
+    signingConfigs {
+        val propsPath = System.getenv("ALMANAC_SIGNING_PROPERTIES")
+            ?: "${System.getProperty("user.home")}/.config/almanac-signing/signing.properties"
+        val propsFile = File(propsPath)
+        if (propsFile.isFile) {
+            val props = Properties().apply { propsFile.inputStream().use(::load) }
+            create("release") {
+                storeFile = File(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
